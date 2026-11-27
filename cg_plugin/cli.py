@@ -1,0 +1,134 @@
+"""One JSON tool backed by the local CodeGraph CLI."""
+
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Mapping
+
+from .paths import _absolute, find_indexed_repo, resolve_tool_cwd
+
+_SYMBOL_MODES = ("query", "explore", "callers", "callees", "impact")
+_MODES = ("query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status")
+_FIELDS = {"mode", "query", "repo", "path"}
+_OUTPUT_CAP = 24000
+_DIAGNOSTIC_CAP = 1024
+_MARKER = "\n[codegraph output truncated]"
+
+SCHEMA = {
+    "name": "codegraph",
+    "description": "Explore a local CodeGraph index: find symbols, inspect code and relationships, "
+    "find affected code, check index status, or explicitly sync an existing index.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": list(_MODES), "default": "query",
+                     "description": "Operation; sync requires an existing local index."},
+            "query": {"type": "string", "description": "Required symbol or phrase for query, "
+                      "explore, callers, callees and impact. For node supply a symbol and/or path. "
+                      "For affected, newline-delimited file paths; provide at least one file via "
+                      "query or path. Omit for sync and status."},
+            "repo": {"type": "string", "description": "Working directory when TERMINAL_CWD is unset."},
+            "path": {"type": "string", "description": "Source file for node or affected; also a cwd "
+                     "hint when neither TERMINAL_CWD nor repo is set."},
+        },
+        "additionalProperties": False,
+    },
+}
+
+
+def _bounded(text, limit):
+    if len(text) <= limit:
+        return text, False
+    return text[:limit - len(_MARKER)] + _MARKER, True
+
+
+def _failure(mode, code, message, **details):
+    message, truncated = _bounded(message, _DIAGNOSTIC_CAP)
+    return json.dumps({"ok": False, "mode": mode, "truncated": truncated,
+                       "error": {"code": code, "message": message, **details}})
+
+
+def _validate(args):
+    if not isinstance(args, Mapping) or args.keys() - _FIELDS:
+        raise ValueError("Expected an object with only mode, query, repo, and path")
+    if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in args.values()):
+        raise ValueError("Supplied fields must be non-empty strings without NUL bytes")
+    mode = args.get("mode", "query")
+    query, path = args.get("query"), args.get("path")
+    if mode not in _MODES:
+        raise ValueError("Unknown codegraph mode")
+    if mode in _SYMBOL_MODES and query is None:
+        raise ValueError(f"{mode} requires query")
+    if mode in ("sync", "status") and query is not None:
+        raise ValueError(f"{mode} does not accept query")
+    if mode in ("node", "affected") and query is None and path is None:
+        raise ValueError(f"{mode} requires query or path")
+    return mode, query, args.get("repo"), path
+
+
+def _command(mode, query, repo, path, terminal_cwd, getcwd):
+    cwd = resolve_tool_cwd(terminal_cwd, repo, path, getcwd)
+    if mode == "sync":
+        cwd = find_indexed_repo(cwd)
+        if cwd is None:
+            return None, None
+    if mode in ("sync", "status"):
+        return cwd, [mode, "--", str(cwd)]
+
+    argv = [mode, "-p", str(cwd)]
+    if mode in ("node", "affected") and path is not None:
+        # The operand that supplied a fallback cwd was relative to process cwd.
+        source = str(_absolute(path, (lambda: cwd) if terminal_cwd or repo else getcwd))
+    else:
+        source = None
+    if mode == "node" and source is not None:
+        argv.extend(["--file", source])
+    if mode == "affected":
+        files = [source] if source is not None else []
+        files.extend(str(_absolute(line, lambda: cwd))
+                     for line in (query or "").splitlines() if line.strip())
+        argv.extend(["--", *dict.fromkeys(files)])
+    elif query is not None:
+        argv.extend(["--", query])
+    return cwd, argv
+
+
+def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd):
+    def handler(args, **context):
+        mode = "query"
+        try:
+            if isinstance(args, Mapping) and args.get("mode") in _MODES:
+                mode = args["mode"]
+            mode, query, repo, path = _validate(args)
+        except Exception as exc:
+            return _failure(mode, "invalid_arguments", str(exc))
+
+        try:
+            cwd, command = _command(mode, query, repo, path, environ.get("TERMINAL_CWD"), getcwd)
+        except Exception as exc:
+            return _failure(mode, "invalid_cwd", str(exc))
+        if cwd is None:
+            return _failure(mode, "not_indexed", "No local CodeGraph index found for sync")
+
+        timeout = 30 if mode == "explore" else 10
+        try:
+            binary = which("codegraph")
+            if not binary:
+                return _failure(mode, "binary_missing", "codegraph not found on PATH")
+            proc = run(
+                [os.path.abspath(binary), *command], cwd=str(cwd), timeout=timeout, shell=False,
+                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                errors="replace", check=False,
+            )
+            if proc.returncode:
+                return _failure(mode, "nonzero_exit", proc.stderr.strip() or "codegraph exited unsuccessfully",
+                                returncode=proc.returncode)
+            output, truncated = _bounded(proc.stdout, _OUTPUT_CAP)
+            return json.dumps({"ok": True, "mode": mode, "output": output, "truncated": truncated})
+        except subprocess.TimeoutExpired:
+            return _failure(mode, "timeout", f"codegraph timed out after {timeout} seconds")
+        except Exception as exc:
+            return _failure(mode, "execution_error", str(exc))
+
+    return handler

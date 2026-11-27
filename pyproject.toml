@@ -1,0 +1,37 @@
+[project]
+name = "hermes-codegraph"
+version = "0.1.0"
+description = "Hermes plugin for local CodeGraph symbol exploration"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "idoom" }]
+keywords = ["hermes", "codegraph", "code-intelligence", "symbols"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/idoomblast/hermes-codegraph"
+Repository = "https://github.com/idoomblast/hermes-codegraph"
+Issues = "https://github.com/idoomblast/hermes-codegraph/issues"
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

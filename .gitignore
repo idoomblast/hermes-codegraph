@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Tooling caches
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Build output
+build/
+dist/
+
+# Local environments
+.venv/
+uv.lock
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+
+# Runtime artifacts
+*.log
+.env
+.env.*
+
+# CodeGraph index (per-machine, never committed)
+.codegraph/
+
+# Hermes planning artifacts
+.hermes/
