@@ -28,9 +28,9 @@ SCHEMA = {
                       "explore, callers, callees and impact. For node supply a symbol and/or path. "
                       "For affected, newline-delimited file paths; provide at least one file via "
                       "query or path. Omit for sync and status."},
-            "repo": {"type": "string", "description": "Working directory when TERMINAL_CWD is unset."},
+            "repo": {"type": "string", "description": "Working directory; overrides TERMINAL_CWD."},
             "path": {"type": "string", "description": "Source file for node or affected; also a cwd "
-                     "hint when neither TERMINAL_CWD nor repo is set."},
+                     "hint when neither repo nor TERMINAL_CWD is set."},
         },
         "additionalProperties": False,
     },

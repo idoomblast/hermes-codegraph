@@ -75,7 +75,7 @@ Ask Hermes to use `codegraph`, or call the tool directly with JSON arguments:
 
 Only these fields are accepted: `mode`, `query`, `repo`, and `path`. Values must be non-empty strings without NUL bytes; unknown fields are rejected. `sync` and `status` do not accept `query`.
 
-The working directory is selected in this order: `TERMINAL_CWD`, then `repo`, then `path` (its parent when it is a file), then the process cwd. Relative paths resolve from the selected directory; `~` is expanded. An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
+The working directory is selected in this order: `repo`, then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. Relative paths resolve from the selected directory; `~` is expanded. An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
 
 ### Examples
 

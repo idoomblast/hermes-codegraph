@@ -29,7 +29,7 @@ Success criteria:
 
 - Registered with `ctx.register_tool(...)`, toolset `codegraph`.
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
-- Working directory: `TERMINAL_CWD` first, then an explicit `repo` or `path` argument, then the process cwd.
+- Working directory: an explicit `repo` first, then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd.
 - Per-call timeout: 30 seconds for `explore`, 10 seconds otherwise. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 

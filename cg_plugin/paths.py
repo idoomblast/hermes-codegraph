@@ -11,7 +11,11 @@ def _absolute(value, getcwd):
 
 
 def resolve_tool_cwd(terminal_cwd, repo, path, getcwd):
-    base = terminal_cwd or repo
+    # An explicit repo is a stronger signal than the ambient terminal cwd. A
+    # gateway can keep TERMINAL_CWD at its launch directory while a tool call
+    # names a different repository; repo must win or the tool inspects the
+    # wrong tree.
+    base = repo or terminal_cwd
     if base is not None:
         directory = _absolute(base, getcwd)
     elif path is not None:

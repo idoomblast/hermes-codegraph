@@ -50,8 +50,8 @@ The accepted fields are `mode`, `query`, `repo`, and `path`. All supplied fields
 
 The working directory is selected in this order:
 
-1. `TERMINAL_CWD`
-2. `repo`
+1. `repo`
+2. `TERMINAL_CWD`
 3. `path` (its parent when it is a file)
 4. the process cwd
 

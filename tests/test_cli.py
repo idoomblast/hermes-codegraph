@@ -157,11 +157,27 @@ def test_sync_and_affected_require_explicit_scope(cli, tmp_path):
     (inner / ".git").touch()
     assert json.loads(h({"mode": "sync", "repo": "inner"}))["error"]["code"] == "not_indexed"
     env["TERMINAL_CWD"] = "missing"
-    assert json.loads(h({"mode": "sync", "repo": str(tmp_path)}))["error"]["code"] == "invalid_cwd"
+    assert json.loads(h({"mode": "sync"}))["error"]["code"] == "invalid_cwd"
     assert not calls and not lookups
+    assert json.loads(h({"mode": "sync", "repo": str(tmp_path)}))["ok"]
+    assert calls[0][0] == [BIN, "sync", "--", str(tmp_path)]
+    calls.clear()
     env["TERMINAL_CWD"] = str(tmp_path)
     assert json.loads(h({"mode": "sync"}))["ok"]
     assert calls[0][0] == [BIN, "sync", "--", str(tmp_path)]
+
+
+def test_explicit_repo_wins_over_ambient_terminal_cwd(cli, tmp_path):
+    _, handler, calls, _, env = cli
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env["TERMINAL_CWD"] = str(ambient)
+    result = json.loads(handler()({"mode": "status", "repo": str(repo)}))
+    assert result["ok"]
+    assert calls[0][0] == [BIN, "status", "--", str(repo)]
+    assert calls[0][1]["cwd"] == str(repo)
 
 
 def test_tool_schema_is_one_function_with_all_modes(cli):

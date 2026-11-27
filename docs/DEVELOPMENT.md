@@ -48,7 +48,7 @@ If the tool handle is `None`, middleware is still recorded, but as a pure passth
 - The schema accepts only `mode`, `query`, `repo`, and `path`.
 - Values must be non-empty strings without NUL bytes.
 - `sync` and `status` reject `query`; `node` and `affected` require `query` and/or `path`.
-- The working directory is `TERMINAL_CWD`, then `repo`, then `path` (its parent when it is a file), then the process cwd.
+- The working directory is an explicit `repo`, then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd.
 - `codegraph` is resolved with `shutil.which` on every call. Do not hardcode an absolute path.
 - `explore` has a 30-second timeout; every other mode has 10 seconds.
 - Output is capped at 24,000 characters and diagnostics at 1,024 characters.
