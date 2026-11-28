@@ -1,6 +1,6 @@
 # Usage
 
-This page documents the `codegraph` tool, its argument handling, output contract, session prompt hint, and search nudge. For installation, see the [README](../README.md).
+This page documents the `codegraph` tool, its argument handling, output contract, session prompt hint, passive first-touch hints, and search nudge. For installation, see the [README](../README.md).
 
 ## Tool modes
 
@@ -57,7 +57,7 @@ The working directory is selected in this order:
 
 An invalid selected directory is an error; it is not a reason to try another repository. Relative cwd hints resolve from the process cwd. For `node` and `affected`, a relative source path is resolved against the selected cwd, or from the process cwd if that path supplied the cwd hint. Additional `affected` paths resolve from the selected cwd. `~` is expanded.
 
-An index is identified by a `.codegraph/codegraph.db` file, not just the `.codegraph` directory name.
+An index is identified by a `.codegraph/codegraph.db` file, not just the `.codegraph` directory name. An unindexed Git repository is identified by a `.git` directory or worktree file.
 
 The CLI runs without a shell or stdin. The timeout is 30 seconds for `explore` and 10 seconds for every other mode.
 
@@ -89,45 +89,88 @@ Error codes:
 
 Output is capped at 24,000 characters and diagnostics at 1,024 characters. A capped output ends with the marker `[codegraph output truncated]`. These are returned-text caps, not subprocess pipe-memory limits.
 
-## Session prompt hint
+## Exact-cwd startup hint (`codegraph.index-hint`)
 
 After a tool registration is accepted, the plugin registers one system prompt section named `codegraph.index-hint` at `position="after_memory"` with a 400-character cap. The registrar is optional: a host without one still gets the tool, and the plugin logs a warning that the prompt section is unavailable. A prompt registration failure also logs a warning and leaves the tool and its eager visibility intact.
 
-The section is rendered from the session's logical working directory. It is present only when `<session cwd>/.codegraph/codegraph.db` is a file at that exact directory. An empty `.codegraph/` directory, a directory named `codegraph.db`, a nested cwd under an indexed parent, or a relative, missing, or invalid cwd produces no section. The check does not consult `TERMINAL_CWD`, environment fallbacks, the process cwd, a cache, or the CLI; a probe error is silent.
+The startup section is rendered from the session's logical working directory:
 
-The section is exactly three lines and under 400 characters:
+- **Indexed exact cwd:** when `<session cwd>/.codegraph/codegraph.db` is a file at that exact directory, the section emits:
 
-```text
-This repository has a CodeGraph index.
-Prefer codegraph in query mode for definitions and symbol lookup.
-Use read_file for full-file context.
-```
+  ```text
+  This repository has a CodeGraph index.
+  Prefer codegraph in query mode for definitions and symbol lookup.
+  Use read_file for full-file context.
+  ```
 
-Core renders plugin prompt sections once when a new session's prompt is first built and persists the result verbatim. Later turns reuse the frozen bytes, and an ordinary resume restores them from the persisted prompt instead of probing again. An index that appears or disappears mid-session therefore does not change the current session's hint. Start a new session in the indexed directory to get it, or in an unindexed directory to omit it.
+  It also records `(session_id, canonical_cwd)` in `observed_startup` so later cross-repo passive hints do not repeat the notice for that startup root.
+- **Unindexed Git startup:** when the exact cwd is not indexed, `inspect_repo(cwd)` walks up to check for an unindexed `.git` root (directory or worktree file). If found, `codegraph.index-hint` emits a one-time status notice (`Continue with native search and read tools.`, or `Read-only profile: continue with native search and read tools.` for read-only profiles), never suggesting `codegraph init`.
+- **Non-Git or invalid cwd:** an unindexed non-Git directory, missing/relative/invalid cwd, or probe error produces `""` (silent). The check does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
+
+Core renders plugin prompt sections once when a new session's prompt is first built and persists the result verbatim. Later turns reuse the frozen startup snapshot. However, a frozen startup snapshot does not prevent a new first-touch `_codegraph_hint` in a different repository root later in the same session.
 
 Known limitation: a callable prompt section is not a supported plugin-isolation surface under `plugins.isolation: host`. The hint is only expected where the plugin runs `in_process`.
 
+## Passive first-touch hints (`_codegraph_hint`)
+
+When a session touches a repository via `read_file`, `search_files`, or a qualifying static `terminal` read or search call, the plugin may insert one additive `_codegraph_hint` JSON member into the tool result before its closing brace. Existing fields and bytes are preserved; `read_file` is never blocked, file content remains unchanged, and no symbol nudge tier (`_codegraph_nudge`) is spent.
+
+### Lazy cross-repo discovery vs unindexed Git status
+
+- **Indexed cross-repo touch (`_codegraph_hint`):**
+  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup."` once per `(session_id, canonical_repo)`.
+  - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), including inside an indexed startup root, the plugin emits `"This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup. Use read_file for full-file context."` once per `(session_id, canonical_repo)`.
+  - Indexed `_codegraph_hint` requires `codegraph` on `PATH` and does not spend a `_CAP = 3` symbol tier.
+- **Unindexed Git status notice (`_codegraph_hint`):**
+  - On `search_files` or a qualifying terminal read/search inside an unindexed Git repository (`.git` directory or worktree file, even when `codegraph` is not on `PATH`), the plugin emits one status notice per `(session_id, canonical_repo)`.
+  - The 5 named read-only profiles (`explorer`, `reviewer`, `plan-reviewer`, `librarian`, `oracle`) receive:
+    `This Git repository has no CodeGraph index yet. Read-only profile: continue with native search and read tools.`
+  - Other or unspecified profiles receive:
+    `This Git repository has no CodeGraph index yet. Continue with native search and read tools.`
+  - Neither notice mentions `codegraph init` or automatic initialization/synchronization.
+- **Non-Git directories:** paths outside any `.codegraph/codegraph.db` or `.git` boundary stay silent with no `_codegraph_hint` and no `_codegraph_nudge`.
+
+### Passive scopes for native `read_file`
+
+- Eligible **absolute** native `read_file` paths (pointing to an existing regular non-config/non-docs source file without crossing a repository boundary via symlink) need no host base metadata.
+- **Relative** native `read_file` paths remain byte-identical unchanged unless the host supplies the verified effective native base via `native_read_base` (`native_read_base` defaults to `None` on current Hermes).
+- Native `read_file` calls in the startup root, config/docs files, failed reads (`exit_code != 0` or missing string `content`), unindexed Git repos, and non-Git directories stay byte-identical.
+
 ## Search nudge
 
-When a `search_files` or terminal `grep`/`rg` call is a conservative single-symbol lookup inside an indexed repository, the plugin appends one additive `_codegraph_nudge` string member to the result JSON before its closing brace. Existing fields and bytes are preserved; the original object is never reserialized. The nudge is a note, never a hard block. The search still runs and returns its full result.
+When a `search_files` or qualifying static terminal symbol search inside an indexed repository is not already consumed by a first-touch `_codegraph_hint`, the plugin inserts one additive `_codegraph_nudge` string member before the result JSON's closing brace. Existing fields and bytes are preserved; the original object is never reserialized. The nudge is a note, never a hard block. The search still runs and returns its full result.
 
 ### Accepted grammar
 
 A call qualifies only when all of the following hold:
 
-- **`search_files`**: `pattern` is a full-match ASCII identifier `[A-Za-z_][A-Za-z0-9_]*`; `target` defaults to or is `content`; `output_mode` is `content` (not `files_only` or `count`); `path` (default `.`) is not a config/text-only path or glob; `file_glob` (when set) is a simple filename glob, not multiline, shell, or config-only. Config/text clues are rejected case-insensitively: `.env` and `.env.*`, `config`/`configs`/`settings`/`docs` path components (including filenames whose stem matches), and `*.json`/`*.yaml`/`*.yml`/`*.toml`/`*.ini`/`*.cfg`/`*.conf`/`*.md`/`*.txt` and their concrete files.
-- **`terminal`**: the command is `grep` or `rg` at `argv[0]`, under 8 KiB of raw text, with no shell control characters (`|&;<>`, newlines), expansions, backticks, backslashes, comments, glob metacharacters, or non-false `background`. Only clustered short flags from `rRnwiHF` (grep) / `nwiHF` (rg), standalone `--`, and the long forms `--line-number`, `--fixed-strings`, `--word-regexp`, `--ignore-case`, `--with-filename`, plus `--recursive` (grep only) are accepted. The identifier is a full-match ASCII symbol; subsequent operands are existing local path operands (not options, config/text paths, or multiple roots). No operands means cwd for `rg` or recursive grep.
-- The resolved anchor or anchors canonicalize to the same indexed repo: a directory containing `.codegraph/codegraph.db`, found by walking up to a `.git` boundary. Unindexed, marker-only, or multi-root targets are quiet.
+- **`search_files`**:
+  - For symbol nudges (`_codegraph_nudge`): `pattern` is a full-match non-config ASCII identifier `[A-Za-z_][A-Za-z0-9_]*`; `target` defaults to or is `content`; `output_mode` is `content` (or omitted); `path` (default `.`) is not a config/text-only path or glob; `file_glob` (when set) is a simple filename glob, not multiline, shell, or config-only.
+  - For passive first-touch `_codegraph_hint` (indexed cross-repo or unindexed Git): `target="files"` (simple filename glob) and `output_mode` of `files_only` or `count` also qualify as repository touches without spending a symbol tier.
+  - Config/text clues are rejected case-insensitively: `.env` and `.env.*`, `config`/`configs`/`settings`/`docs` path components (including filenames whose stem matches such as `settings.py` or `config.yaml`), and `*.json`/`*.yaml`/`*.yml`/`*.toml`/`*.ini`/`*.cfg`/`*.conf`/`*.md`/`*.txt` and their concrete files.
+- **`terminal` (static foreground calls under 8 KiB)**:
+  - **Supported programs:** searchers `grep`, `egrep`, `fgrep`, `rg`, `ag`, `ack`; standalone read-only viewers `cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`; neutral `echo`, `printf` (static format only), and `cat <<'EOF'` (unexpanded/quoted stdin heredocs).
+  - **Supported wrappers and shell chains:** `env` (`-C`/`--chdir`, locale variables), `timeout`, `sudo`, `nice`, `ionice`, `time`, `command`, `exec` (only terminating the active shell leg unless confined to a pipeline subshell), `nohup`, `builtin` (`cd`/`pushd` only); logical `cd`/`pushd` across `&&`, `||`, `;`, `&` chains; and pipelines whose downstream stages are stdin-only filters from `head`, `tail`, `wc`, `cat`, `sed`, `awk` (with no heredoc and no file operands, or `-`).
+  - **Explicit read-only and search examples:**
+    - `cd repo && rg -n -A 3 Widget src | head -40`
+    - `sed -n '1,50p' src/main.py`
+  - **Allowed options and syntax:** shared flags `-nwiHF` / `--line-number` / `--fixed-strings` / `--word-regexp` / `--ignore-case` / `--with-filename`, recursive flags (`-r`/`-R`/`--recursive` where supported), context `-A`/`-B`/`-C` (`--after-context`/`--before-context`/`--context`) with decimal counts, `-e`/`--regexp` (single symbol), grep `--include=...` / rg `-g`/`--glob` with simple source globs (`*.ext` or literal filenames), `head`/`tail` numeric shorthand (`-50`), `sed -n` print/quit scripts (`1,50p`, `10q`), and `awk` `NR`/`FNR` print-only scripts (`NR<=50{print}`).
+- All resolved target anchors must exist on disk and resolve to the same `RepoStatus` (same indexed repository or same unindexed Git repository, found by walking up to `.codegraph/codegraph.db` or `.git`, without symlink repository-boundary escapes).
 
-The classifier never executes the search command, examines result metadata, consults index contents, or auto-initializes an index. Not every identifier-shaped word is treated as reliably symbolic; unknown natural-language cases are a heuristic limitation and are skipped.
+The classifier never executes the search command, examines result metadata, consults index contents, or auto-initializes or auto-syncs an index. Not every identifier-shaped word is treated as reliably symbolic; unknown natural-language cases are a heuristic limitation and are skipped.
 
-### Skip classes
+### Exclusions and skip classes
 
-No nudge is added, and the original result is returned unchanged, for: regex or multi-word patterns; `target="files"` or `output_mode` of `files_only`/`count`; filename, config-value, or text hunts; config/text-only paths and globs; pipes, redirects, semicolons, command substitution, globbing, env prefixes, `cd`, `sudo`, `find`, malformed quotes, `-e`/`-f` pattern sources, `--files`, `-l`/`-c`, background flags, implicit-stdin grep, unknown flags, non-string arguments, commands over 8 KiB, unindexed repos, marker-only directories, unindexed nested Git roots, and targets spanning multiple roots. A `codegraph` call itself resets the streak but returns its own result unchanged.
+No `_codegraph_nudge` or `_codegraph_hint` is added, and the original result is returned unchanged, for:
+
+- **Remote, dynamic, or malformed syntax:** remote/URI targets containing `:` or starting with `//`; path-qualified commands (`/usr/bin/rg`); `$`, `` ` ``, subshells `()`, brace expansions `{}`, leading `~`, unquoted glob metacharacters (`*?[]`) outside grep `--include=`; active `$`/` `` ` inside double quotes or unquoted heredocs; malformed quotes, dangling escapes, unfinished connectors, commands over 8 KiB, NUL bytes, or non-false `background`.
+- **Unsupported redirections and pipelines:** `<`, `>`, numeric input descriptors (`0<`), non-filter pipeline stages, `wc` as a standalone reader, or `sed`/`awk` scripts outside the print-only allowlist.
+- **Ambiguous or restricted paths:** config/docs components, stems, or suffixes; `CDPATH` ambiguity on bare relative `cd`/`pushd`; `..` traversal across a symlinked logical cwd whose logical parent differs from its physical parent; symlinks crossing repository boundaries; or targets spanning multiple repositories.
+- **Non-symbol / non-indexed exclusions:** regex or multi-word patterns, `target="files"`, `files_only`/`count`, unknown flags, implicit-stdin grep, unindexed Git repos (no symbol `_codegraph_nudge`; only one passive `_codegraph_hint`), marker-only `.codegraph` directories without `codegraph.db`, and non-Git directories (completely silent). A `codegraph` call itself resets the streak but returns its own result unchanged.
 
 ### Tiers, reset, and cap
 
-The policy is tracked per `(session_id, canonical_repo)`:
+The symbol nudge policy is tracked per `(session_id, canonical_repo)`:
 
 | Tier | When | Text |
 | --- | --- | --- |
@@ -135,23 +178,30 @@ The policy is tracked per `(session_id, canonical_repo)`:
 | T2 | Second consecutive qualifying search | Prefer codegraph in query mode for the next symbol lookup in this repo. |
 | T3 | Third consecutive qualifying search | Use codegraph in query mode for indexed symbols; use read_file for full-file context. |
 
-After the third annotation the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved. The cap of three annotations per key is never replenished by a reset.
+After the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
 
 ### Bounded state
 
-Dedup state lives in a `threading.Lock`-guarded `OrderedDict` capped at 1,024 `(session_id, canonical_repo)` keys with least-recently-used eviction. On eviction the key's slot is marked in a fixed 65,536-bit tombstone `bytearray` (`key_hash(key) % 65536`); a cache miss into a marked slot suppresses the nudge for the rest of the process lifetime. This has no false negatives within a process; a hash collision only skips an advisory nudge rather than over-nudging. `key_hash` is injectable for deterministic tests.
+Both `NudgePolicy` and each of the three `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) keep state in a `threading.Lock`-guarded `OrderedDict` capped at 1,024 `(session_id, canonical_repo)` keys with least-recently-used eviction. On eviction the key's slot is marked in a fixed 65,536-bit tombstone `bytearray` (`key_hash(key) % 65536`); a cache miss into a marked slot suppresses the advisory for the rest of the process lifetime. This has no false negatives within a process; a hash collision only skips an advisory rather than over-nudging. `key_hash` is injectable for deterministic tests.
 
-### Additive JSON member
+### Additive JSON member and footer preservation
 
-For a qualifying result that is exactly one complete JSON object, a dict with no top-level `_codegraph_nudge`, and not an unsuccessful, approval, or background response, the member `"_codegraph_nudge": "<tier text>"` is inserted before the closing brace. Only the new string value is serialized; the original object and its fields are never reserialized. For an empty object `{}` the member is inserted with no leading comma. Non-object, malformed, suffixed (JSON followed by prose), or already-annotated results are passed through unchanged with no log or budget use.
+For a qualifying result that is a complete JSON object (`dict` with no duplicate keys or `NaN`/`Infinity` constants), has no top-level `_codegraph_nudge` or `_codegraph_hint`, and is not an unsuccessful, approval, or background response (`error`, `ok: false`, `success: false`, `approval_required`/`blocked`/`running`, non-0/1 `exit_code`, or `exit_code != 0` / missing string `content` on `read_file` and shell reads), the member `"_codegraph_nudge": "<tier text>"` or `"_codegraph_hint": "<hint text>"` is inserted before the closing brace via `raw_decode` offset splicing. Only the new string value is serialized; the original object and its fields are never reserialized. For an empty object `{}` the member is inserted with no leading comma.
+
+Trailing text after the JSON object is accepted only when it is whitespace-only or starts with the exact `agents-md-injector` footer prefix `\n\n---\n\nInstructions from:`, and any such footer is preserved verbatim after the closing brace. Non-object, malformed, other suffixed prose, failed, or already-annotated results are passed through byte-identical with no log or budget use.
 
 ### Middleware ordering
 
-The nudge runs as `tool_execution` middleware, not `transform_tool_result`. It calls `next_call(args)` exactly once, outside the plugin failure guard, and asks the policy to annotate the downstream result. A plugin that owns `transform_tool_result` runs after the execution middleware chain produces the final string: it receives valid complete JSON with the nudge member already present and may append trailing prose. The nudge never retries, forwards modified args, intercepts downstream errors, or attempts to recover a result from a later transform. A composed inner wrapper returning JSON plus prose is passed through unchanged.
+The plugin runs as `tool_execution` middleware, not `transform_tool_result`. It calls `next_call(args)` exactly once, outside the plugin failure guard, and asks the policy to annotate the downstream result:
+
+- **Outer `tool_execution` before host `transform_tool_result`:** `agents-md-injector` (on `transform_tool_result`) runs after the `tool_execution` middleware chain produces the result string; it receives valid complete JSON with `_codegraph_nudge` or `_codegraph_hint` already present and may append a trailing `\n\n---\n\nInstructions from:` footer.
+- **Outer `tool_execution` around an inner injector / wrapper:** if an inner `tool_execution` wrapper or `next_call` already appended an `agents-md-injector` footer (`\n\n---\n\nInstructions from:`), `raw_decode` splices the additive member before the JSON object's closing brace and preserves the trailing footer verbatim. A composed inner wrapper returning JSON followed by any other non-whitespace prose is passed through unchanged.
+
+The middleware never retries, forwards modified args, intercepts downstream errors, or attempts to recover a result from a later transform.
 
 ### Middleware registration
 
-The plugin registers one `tool_execution` callback via `ctx.register_middleware` when the registrar is callable. If the tool handle is `None` because registration was refused, middleware is still recorded but its callback is a pure `next_call(args)` passthrough with no nudges. An absent or raising registrar disables only the search nudge; the tool and eager visibility remain conditional on the accepted handle.
+The plugin registers one `tool_execution` callback via `ctx.register_middleware` when the registrar is callable. If the tool handle is `None` because registration was refused, middleware is still recorded but its callback is a pure `next_call(args)` passthrough with no advisories. An absent or raising registrar disables only the middleware advisories; the tool and eager visibility remain conditional on the accepted handle.
 
 ## Compatibility and limitations
 
@@ -160,4 +210,4 @@ The plugin registers one `tool_execution` callback via `ctx.register_middleware`
 - Hosted isolation cannot apply an in-process change to the main Hermes process.
 - An explicit `tools.tool_search.defer: [codegraph]` still takes precedence over eager registration.
 - The plugin does not start an MCP server, need a daemon, auto-initialize an index, or auto-sync after edits.
-- `read_file` is never blocked, rewritten, or nudged.
+- `read_file` is never blocked, file content remains unchanged, and relative native reads remain byte-identical unless the host provides a verified effective base.

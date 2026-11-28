@@ -6,23 +6,25 @@ This page is for contributors and maintainers. User-facing behavior lives in the
 
 - Make symbol lookup in an indexed repository the default path, instead of a grep, read, read, read loop.
 - Expose one tool with a small schema, not one tool per operation.
-- Keep `read_file` as the way to read a file end to end. Do not block, rewrite, or nudge it.
-- Fail open. A missing CLI, timeout, bad path, or incompatible host must not break a normal search or plugin load.
+- Keep `read_file` as the way to read a file end to end: `read_file` is never blocked and file content remains unchanged, with at most one passive first-touch `_codegraph_hint` JSON member added on eligible reads outside the startup root.
+- Distinguish unindexed Git repositories (`.git` directory or worktree file) with a one-time status notice from silent non-Git directories.
+- Fail open. A missing CLI, timeout, bad path, malformed payload, or incompatible host must not break a normal search or plugin load.
 - Never auto-initialize or auto-sync an index. Index lifecycle remains explicit.
 
 ## Repository layout
 
 ```text
 .
-├── __init__.py              # register(ctx): tool, middleware, eager registration, prompt section
-├── plugin.yaml              # plugin manifest
+├── __init__.py              # register(ctx): shared AdvisoryState, tool, middleware, eager, prompt
+├── plugin.yaml              # plugin manifest (0.2.0)
+├── pyproject.toml           # package metadata, Python >=3.9, dependencies = []
 ├── cg_plugin/
 │   ├── cli.py               # tool schema, validation, command mapping, subprocess wrapper
 │   ├── eager.py             # in-process eager registration adapter
-│   ├── nudge.py             # search nudge policy, state, additive JSON member
-│   ├── paths.py             # cwd and index resolution
-│   ├── prompt.py            # session prompt hint
-│   └── search_intent.py     # search_files and terminal grep/rg classifier
+│   ├── nudge.py             # AdvisoryState, NudgePolicy, raw_decode splice, footer preservation
+│   ├── paths.py             # cwd resolution and inspect_repo (.codegraph/codegraph.db / .git)
+│   ├── prompt.py            # session prompt hint (indexed startup + unindexed Git notice)
+│   └── search_intent.py     # static shell segment parser, search_files & terminal inspection
 ├── docs/
 │   ├── DESIGN-CONTRACT.md
 │   ├── DEVELOPMENT.md
@@ -32,14 +34,14 @@ This page is for contributors and maintainers. User-facing behavior lives in the
 
 ## Registration flow
 
-`__init__.py::register(ctx)` does four things:
+`__init__.py::register(ctx)` creates one shared `AdvisoryState` (when the tool handle is accepted) and does four things:
 
 1. Registers the `codegraph` tool with schema `SCHEMA` and handler `make_handler()`.
-2. Registers one `tool_execution` middleware when the host exposes `register_middleware`.
+2. Constructs `NudgePolicy(advisory_state=advisory_state)` (leaving `native_read_base=None` on current Hermes) and registers one `tool_execution` middleware when the host exposes `register_middleware`.
 3. Calls `force_eager("codegraph")` when the tool handle was accepted.
-4. Registers the `codegraph.index-hint` system prompt section when the host exposes a registrar.
+4. Registers the `codegraph.index-hint` system prompt section with `partial(render_index_hint, advisory_state=advisory_state)` when the host exposes `register_system_prompt_section`.
 
-If the tool handle is `None`, middleware is still recorded, but as a pure passthrough. An absent or raising middleware registrar disables only the nudge. Eager registration and the prompt hint remain conditional on an accepted tool handle.
+If the tool handle is `None`, middleware is still recorded, but as a pure passthrough (`make_tool_execution_middleware(None)`). An absent or raising middleware registrar disables only the middleware advisories. Eager registration and the prompt hint remain conditional on an accepted tool handle.
 
 ## Tool wrapper
 
@@ -65,68 +67,102 @@ The important constraints:
 - Never add the tool to `hermes-webhook`, `hermes-acp`, `hermes-api-server`, `hermes-gateway`, or any unknown bundle. The webhook selection must remain exactly `web_search`, `web_extract`, `vision_analyze`, and `clarify`.
 - Clear `toolsets._resolve_toolset_memo` and `model_tools._clear_tool_defs_cache()` after mutation.
 - Do not import `model_tools` from `register()`. Discovery can call `register()` while the main thread holds the import lock; importing it again can deadlock plugin loading. Reuse the module from `sys.modules` when present.
-- Wrap the whole operation in a failure guard. On an immutable container or incompatible host surface, log once, roll back any partial mutation, and leave the tool as a normal deferred plugin tool.
+- Wrap the whole operation in a failure guard. On an immutable container or incompatible host surface, log once (`CodeGraph eager registration unavailable; leaving the tool deferred`), roll back any partial mutation, and leave the tool as a normal deferred plugin tool.
 
-The adapter uses private host surfaces. `hermes plugins validate .` reports a warning for those imports by design. A Hermes upgrade can break them; keep the fail-open path and re-run the host compatibility probe after upgrades.
+The adapter uses private host surfaces. `hermes plugins validate .` reports an expected warning for those imports by design. A Hermes upgrade can break them; keep the fail-open path and re-run the host compatibility probe after upgrades.
 
-## Prompt hint
+## Prompt hint and shared AdvisoryState
 
 `cg_plugin/prompt.py` registers one system prompt section, `codegraph.index-hint`, at `position="after_memory"` with a 400-character cap.
 
-It renders only when the session's logical cwd is absolute and contains `.codegraph/codegraph.db` as a file at exactly that directory. It does not consult `TERMINAL_CWD`, the process cwd, a cache, or the CLI. Probe errors are silent.
+- When `<session cwd>/.codegraph/codegraph.db` exists as a file, `render_index_hint` records `(session_id, canonical_cwd)` in `AdvisoryState` bucket `observed_startup` and returns the stable three-line `INDEX_HINT`. It does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
+- When the exact startup cwd is not directly indexed, `render_index_hint` calls `inspect_repo(directory)`. If an unindexed `.git` root (directory or worktree file) is found, it emits a one-time profile-aware status notice via `unindexed_notice` (without suggesting `codegraph init`). Non-Git directories return `""`.
+- Probe errors are silent (`""`).
+- A callable prompt section is not available under `plugins.isolation: host`. The hint is expected only with `in_process` isolation.
 
-A callable prompt section is not available under `plugins.isolation: host`. The hint is expected only with `in_process` isolation.
+`AdvisoryState` in `cg_plugin/nudge.py` is shared in process between `render_index_hint` and `NudgePolicy`:
 
-## Search nudge
+- It maintains three independent buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`), each guarded by one `threading.Lock` and pairing an `OrderedDict` (capacity 1,024) with a 65,536-bit tombstone `bytearray`.
+- `emit_once(kind, key, build, *, unless_seen=None)` checks `unless_seen` and `kind` atomically before invoking `build()`, records the key only when output is nonempty, and sets a tombstone bit on LRU eviction so evicted keys stay suppressed for the process lifetime.
+- In-process state lifetime: `codegraph` tool calls reset only symbol-nudge `streak` on resident `NudgePolicy` keys; they never replenish `_CAP = 3` and never reset `AdvisoryState` buckets.
 
-`cg_plugin/search_intent.py` classifies a search call; `cg_plugin/nudge.py` owns the tier policy, bounded state, and JSON insertion.
+## Static shell inspection and path resolution
+
+`cg_plugin/search_intent.py` inspects `search_files` and foreground `terminal` calls statically without executing commands or consulting index contents:
+
+- **Segment parser (`_scan_segments`):** enforces an 8 KiB raw command byte bound, handles single/double quotes (rejecting `$` and `` ` `` in double quotes or unquoted), backslash continuations/escapes, `#` comments, `;`/`&`/`&&`/`|`/`||`/`\n`, quoted or unexpanded `<<`/`<<-` stdin heredocs, and unquoted `--include=...` globs only for grep `--include`. Rejects `()`, `$`, `` ` ``, `{}`, `\r`, leading `~`, unquoted `*?[]` outside `--include=`, numeric input FDs (`0<`), and unsupported redirections (`<`, `>`).
+- **Wrapper and program allowlists:** unwraps `env` (`-C`/`--chdir`, locale vars), `timeout`, `sudo`, `nice`, `ionice`, `time`, `command`, `exec`, `nohup`, `builtin` (`cd`/`pushd` only). Recognizes searchers (`grep`, `egrep`, `fgrep`, `rg`, `ag`, `ack`), standalone readers (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl` with strict `sed`/`awk` print-only grammars), stdin-only pipeline filters (`head`, `tail`, `wc`, `cat`, `sed`, `awk`), and neutral `echo`/`printf`/`cat <<EOF`.
+- **Every clause validated:** every pipeline and AND-OR leg is validated statically regardless of reachability; unreachable legs skip cwd mutation, disk stat, and candidate yielding, async `&` legs discard state at the list boundary, and `exec` ends the active leg only when not inside a multi-stage pipeline.
+- **Logical cwd vs native operand resolution:**
+  - Terminal `cd`/`pushd` models Bash logical cwd (`_Cwd(logical, physical)`), verifying each traversed directory component via `os.stat` before `..` collapses it, checking `_path_has_config_component` on both logical and physical paths, rejecting `CDPATH` ambiguity, and refusing `..` across symlinked logical cwds whose logical parent differs from their physical parent.
+  - Native `read_file` (`_native_read`) checks `args["path"]` via `resolve_source_target(..., file_only=True, check_target=probe.check_target)`, rejecting config/docs components or suffixes and symlinks crossing repository boundaries. Logical cwd suppression compares `status.root` against `_session_directory(context, ...)` and skips if `status.root == cwd` or if `observed_startup` already recorded that repo.
+  - **Missing-base passthrough on current Hermes:** `NudgePolicy.__init__` accepts an optional `native_read_base` callable, and `__init__.py::register(ctx)` leaves `native_read_base=None`. Because only the host adapter may vouch for a relative native operand's effective directory, relative `read_file` paths return `None` (byte-identical passthrough) unless the host injects a verified `native_read_base` returning an existing absolute directory.
+
+## Passive hints, symbol nudges, and lossless JSON splice
+
+`cg_plugin/nudge.py` owns `AdvisoryState`, `NudgePolicy`, and `make_tool_execution_middleware`:
 
 - Use `tool_execution` middleware, not `transform_tool_result`. The latter is first-string-wins and may already be claimed by another plugin.
-- Qualify only conservative single-symbol lookups in an indexed repo.
-- Never execute the search to decide whether to nudge. The original search still runs.
-- Insert a single additive `_codegraph_nudge` member before the closing brace of one complete JSON object. Never reserialize the original object.
-- Return the exact downstream value unchanged for non-object, malformed, suffixed, or already annotated results.
-- Keep state per `(session_id, canonical_repo)` under a lock, with a bounded LRU and a tombstone bitset so evicted keys do not resurrect.
-- Cap at three annotations per key for the process lifetime. A `codegraph` call resets the streak but does not replenish the cap.
-- Log `nudge_fired` with repo, tier, session id, and tool call id for observability.
-- Fail open. If the policy or insertion fails, return the original result.
+- **Strict `raw_decode` footer offset algorithm (`_validate_result` + `_insert_member`):**
+  1. Skip leading JSON whitespace (`" \t\r\n"`), decode once with `json.JSONDecoder(parse_constant=_reject_constants, object_pairs_hook=_unique_object).raw_decode(result, start)` to obtain `(parsed, end)`, and set `close = end - 1`.
+  2. Require `isinstance(parsed, dict)` and `result[close] == "}"`.
+  3. Inspect `suffix = result[end:]`: accept only whitespace-only trailing text or an `agents-md-injector` footer matching `\A[ \t\r\n]*\n\n---\n\nInstructions from:`. Any other trailing text passes through unchanged.
+  4. Reject results already containing `_codegraph_nudge` or `_codegraph_hint`, or recognizable error/approval/background payloads (`error`, `success is False`, `ok is False`, `approval_required`/`blocked`/`running`, non-0/1 `exit_code`, or `exit_code != 0` on `read_file` and shell reads).
+  5. Splice `f"{json.dumps(field)}: {json.dumps(note)}"` directly at `close` (`result[:close] + (", " if parsed else "") + member + result[close:]`), preserving every original byte before and after `close` (including the trailing `agents-md-injector` footer verbatim).
+- **Routing and budgets:**
+  - Unindexed Git repo (`inspect_repo` finds `.git` without `.codegraph/codegraph.db`): emit `_codegraph_hint` once via `unindexed_notice` for `search_files` and static `terminal` read/search calls (even when `codegraph` binary is absent on `PATH`), using `format_unindexed_notice(profile_name)`. Non-Git paths and unindexed native `read_file` stay silent.
+  - Indexed repo (requires `codegraph` on `PATH`): emit `_codegraph_hint` once via `indexed_passive` on eligible native `read_file` (outside startup root, unseen in `observed_startup`), shell reads (`_READ_HINT`), or cross-repo searches (outside startup root, unseen in `observed_startup`), without spending a symbol tier.
+  - Otherwise, if a single non-config ASCII symbol was searched (`search_files` or terminal search), apply `_codegraph_nudge` (`T1`/`T2`/`T3`) capped at `_CAP = 3` per `(session_id, canonical_repo)` in `NudgePolicy._cache` (capacity 1,024 + 65,536-bit tombstone bitset) and emit one INFO `nudge_fired` log event.
+- Fail open: if policy evaluation or splicing fails, return the original result unchanged.
 
 ## Testing
 
-The suite uses `pytest` with `--import-mode=importlib` and no external services. The CLI is faked in tests; the suite does not require the real `codegraph` binary. GitHub Actions runs the suite and `ruff` on Python 3.9, 3.12, and 3.13.
+The suite uses `pytest` with `--import-mode=importlib` and no external services or network calls. The CLI is stubbed in tests; the suite does not require the real `codegraph` binary. Tests and plugin code stay Python 3.9+ compatible (no PyYAML, no `tomllib`, no runtime `X | Y` type unions).
+
+Cache-free writable worker verification commands:
 
 ```sh
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
-PYTHONDONTWRITEBYTECODE=1 python -m pytest -q
-python -m ruff check .
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /usr/bin/python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/pytest-codegraph
+PYTHONDONTWRITEBYTECODE=1 ruff check --no-cache .
 git diff --check
-hermes plugins validate .
+PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
 ```
 
-Validation must pass `no core override`. The private-core-imports warning is expected.
+Sealed read-only reviewer verification commands (safe with no workspace writes):
 
-### Manual QA
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /usr/bin/python3 -m pytest -q -p no:cacheprovider -o cache_dir=/tmp/pytest-cache --basetemp=/tmp/pytest-ro
+PYTHONDONTWRITEBYTECODE=1 ruff check --no-cache .
+git diff --check
+PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
+```
 
-Use a disposable indexed fixture and a fresh Hermes process with an isolated `HERMES_HOME`.
+`hermes plugins validate .` must pass `no core override`. The private-core-imports warning (`cg_plugin/eager.py`) is expected; when eager registration falls back on an incompatible host, it logs one warning and leaves `codegraph` deferred.
 
-1. Confirm `codegraph` appears exactly once under `hermes-cli` without `tool_search`.
-2. Confirm the webhook-only toolset does not contain `codegraph`.
-3. Run one call in each mode and one `read_file` control.
-4. Run a qualifying single-symbol `search_files` and terminal `rg` in the fixture; confirm the result is complete JSON plus one `_codegraph_nudge` field.
-5. Confirm regex, multi-word, file-target, config-only, piped, redirected, and unindexed searches are unchanged.
-6. Confirm `read_file` output is byte-identical to the control.
-7. Confirm editing a file does not trigger an automatic `codegraph sync`.
+### Local-only QA
+
+Use disposable temporary directories (with temporary `.codegraph/codegraph.db` or `.git` markers and a stubbed `codegraph` CLI on `PATH`) or an isolated `HERMES_HOME` — never mutate production indexes or commit markers.
+
+1. Confirm `codegraph` appears once under `hermes-cli` without `tool_search` and stays absent from `hermes-webhook`, `hermes-acp`, `hermes-api-server`, and `hermes-gateway`.
+2. Run one call in each `codegraph` mode with the stubbed CLI and confirm structured output/errors.
+3. Run an eligible absolute first-touch `read_file` outside the startup root in a temporary indexed repo; confirm `content` is unchanged and one `_codegraph_hint` is added without spending a symbol tier.
+4. Run a relative `read_file` without a host-supplied `native_read_base`; confirm the result is byte-identical.
+5. Run a qualifying single-symbol `search_files` and a piped terminal search (`cd repo && rg -n -A 3 Widget src | head -40`) in the temporary indexed repo; confirm complete JSON plus `_codegraph_nudge` (and preserved `\n\n---\n\nInstructions from:` footer when present).
+6. Confirm a first touch in a temporary unindexed Git repo emits `_codegraph_hint` without mentioning `codegraph init`, while a non-Git scratch directory stays silent.
+7. Confirm editing a file does not trigger an automatic `codegraph sync` or `codegraph init`.
 
 ## Compatibility and failure modes
 
-| Host state | Behavior |
+| State / condition | Behavior |
 | --- | --- |
-| `plugins.isolation: in_process`, compatible core surfaces | Tool is eager, prompt hint may render, nudge may fire. |
-| `plugins.isolation: host` | In-process eager change is unavailable; tool remains a normal plugin tool. |
+| `plugins.isolation: in_process`, compatible core surfaces | Tool is eager, prompt hint renders, passive `_codegraph_hint` and symbol `_codegraph_nudge` may fire. |
+| `plugins.isolation: host` | In-process eager change and callable prompt hint are unavailable; tool remains a normal plugin tool. |
 | Immutable core container or changed private interface | Adapter logs once, rolls back partial changes, leaves the tool deferred. |
-| Missing `codegraph` binary | Tool returns `binary_missing`; schema remains visible. |
+| Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders at exact cwd; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to `_CAP = 3`. |
+| Unindexed Git repo (`.git` dir or worktree file) | Startup/first-touch emits one-time passive status notice (`_codegraph_hint` or prompt notice), even if `codegraph` CLI is absent; never suggests `codegraph init`; `sync` returns `not_indexed`. |
+| Non-Git / scratch directory | No prompt hint, no `_codegraph_hint`, and no `_codegraph_nudge`; all native results stay byte-identical. |
+| Missing `codegraph` binary | Tool returns `binary_missing`; unindexed Git status notices still work; indexed `_codegraph_hint` and `_codegraph_nudge` are suppressed. |
 | Non-zero CLI exit or timeout | Structured error; search and other tools are unaffected. |
-| Unindexed repo | No prompt hint and no nudge. |
 | `tools.tool_search.defer: [codegraph]` | Explicit deferral wins over eager registration. |
 
 ## Release checks
@@ -134,16 +170,16 @@ Use a disposable indexed fixture and a fresh Hermes process with an isolated `HE
 Before publishing a release:
 
 ```sh
-python -m pytest -q
-python -m ruff check .
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /usr/bin/python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/pytest-codegraph
+PYTHONDONTWRITEBYTECODE=1 ruff check --no-cache .
 git diff --check
-hermes plugins validate .
+PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
 ```
 
 Also verify:
 
 - No secrets, tokens, credentials, private paths, or host-specific state are committed.
 - `README.md` describes installation and usage; development details stay in `docs/`.
-- `plugin.yaml`, `pyproject.toml`, and `LICENSE` agree on version and license.
-- The working tree has no `.codegraph/`, `.hermes/`, `__pycache__/`, or local caches.
+- `plugin.yaml`, `pyproject.toml`, and `LICENSE` agree on version (`0.2.0`) and license (`MIT`), with `requires-python = ">=3.9"` and `dependencies = []`.
+- The working tree has no `.codegraph/`, `.hermes/`, `__pycache__/`, `.pytest_cache/`, or `.ruff_cache/`.
 - The public repository contains only the intended branches and history.

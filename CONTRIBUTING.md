@@ -15,12 +15,22 @@ The test suite fakes the `codegraph` CLI; the real binary is not required for un
 
 ## Checks
 
+Writable worker checks (cache-free, isolated basetemp):
+
 ```sh
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
-PYTHONDONTWRITEBYTECODE=1 python -m pytest -q
-python -m ruff check .
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -p no:cacheprovider --basetemp=/tmp/pytest-codegraph
+PYTHONDONTWRITEBYTECODE=1 python -m ruff check --no-cache .
 git diff --check
-hermes plugins validate .
+PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
+```
+
+Sealed read-only reviewer checks (no workspace writes, `__pycache__`, or pytest/ruff caches):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -p no:cacheprovider -o cache_dir=/tmp/pytest-cache --basetemp=/tmp/pytest-ro
+PYTHONDONTWRITEBYTECODE=1 python -m ruff check --no-cache .
+git diff --check
+PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
 ```
 
 `hermes plugins validate .` must pass `no core override`. The private-core-imports warning is expected because eager registration uses host internals with a documented fail-open fallback.
@@ -28,7 +38,7 @@ hermes plugins validate .
 ## Design constraints
 
 - Do not edit the Hermes core tree.
-- Do not block, rewrite, or nudge `read_file`.
+- CodeGraph never blocks `read_file`, changes its content, or spends a symbol tier on it; it may insert one additive passive `_codegraph_hint` JSON member per session and canonical indexed repo on an eligible first touch from outside the repo's root, excluding config/docs; all other results are byte-identical, including relative paths without a verified effective native base.
 - Do not add `codegraph` to `hermes-webhook`, `hermes-acp`, `hermes-api-server`, `hermes-gateway`, or unknown bundles.
 - Do not add automatic index initialization or automatic synchronization.
 - Keep the subprocess wrapper shell-free and resolve `codegraph` from `PATH`.

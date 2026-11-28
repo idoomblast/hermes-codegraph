@@ -1,5 +1,5 @@
 name: codegraph
-version: 0.1.1
+version: 0.2.0
 description: Local CodeGraph CLI for indexed symbol exploration
 author: idoom
 license: MIT
