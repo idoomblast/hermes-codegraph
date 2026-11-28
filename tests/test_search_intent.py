@@ -612,3 +612,142 @@ def test_terminal_inspection_prefers_first_symbol_and_keeps_anchor_order(load_pl
     result = _inspect(load_plugin, source_repo,
                       "cat src/main.py; rg First src | sed -n '1,20p' | awk '{print $1}' | cat; rg Second .")
     assert result == ("search", "First", (source_repo / "src/main.py", source_repo / "src", source_repo))
+
+
+@pytest.mark.parametrize("body", ["$(printf marker)", "`id`", "$HOME", r"\\$HOME", "joined\\\n$HOME"])
+@pytest.mark.parametrize(("operator", "indent"), [("<<", ""), ("<<-", "\t")])
+def test_terminal_vetoes_unquoted_heredoc_expansion(load_plugin, source_repo, body, operator, indent):
+    command = f"cat {operator}EOF\n{indent}{body}\n{indent}EOF\nrg Widget src"
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+@pytest.mark.parametrize("opener", ["<<'EOF'", "<<-'EOF'", '<<"EOF"', r"<<\EOF"])
+def test_terminal_skips_literal_quoted_heredoc(load_plugin, source_repo, opener):
+    command = f"cat {opener}\ncd src\nrm x\n> out\n$HOME `id` $(printf marker)\nEOF\nrg Widget src"
+    assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
+
+
+def test_terminal_allows_escaped_heredoc_metacharacters(load_plugin, source_repo):
+    command = "cat <<EOF\n" + r"\$HOME \`id\` \\ and \\\$HOME" + "\nE\\\nOF\nrg Widget src"
+    assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
+
+
+@pytest.mark.parametrize("leg", [
+    "mkdir scratch-marker", "timeout --unknown 2s rg Widget src", "rg --files src",
+    "rg Widget src | sed 'w out'", "awk '{print > \"out\"}' src/main.py", "head <<EOF",
+    "printf '%n' x", "printf -- -v var '%s' x",
+])
+@pytest.mark.parametrize("separator", [";", "&"])
+def test_terminal_validates_even_unreachable_legs(load_plugin, source_repo, leg, separator):
+    body = "\nordinary body\nEOF\n" if leg.endswith("<<EOF") else " "
+    command = f"cd repo || {leg}{separator}{body}rg Widget '{source_repo / 'src'}'"
+    assert _terminal(load_plugin, source_repo.parent, command) is None
+
+
+def test_terminal_does_not_resolve_operands_in_skipped_legs(load_plugin, source_repo):
+    command = "cd repo || env -C missing rg Widget missing || cd missing; rg Widget src"
+    assert _terminal(load_plugin, source_repo.parent, command) == ("Widget", source_repo)
+
+
+@pytest.mark.parametrize("prefix", [
+    "printf '%n' x", "printf '%1$n' x", "printf -- '%hn' x", "printf -v var '%s' x",
+    "printf -- --help", "printf -- -v var '%s' x", "printf '%s %n' x y",
+])
+def test_terminal_vetoes_unsafe_printf(load_plugin, source_repo, prefix):
+    assert _terminal(load_plugin, source_repo, f"{prefix}; rg Widget src") is None
+
+
+def test_terminal_allows_simple_static_printf(load_plugin, source_repo):
+    assert _terminal(load_plugin, source_repo, r"printf -- '%s\n %%n' x; rg Widget src") == ("Widget", source_repo)
+
+
+@pytest.mark.parametrize("command", [
+    "./cat src/main.py; rg Widget src", "bin/rg Widget src", "/tmp/rg Widget src",
+    "timeout 2s ./rg Widget src", "env LC_ALL=C ./cat src/main.py; rg Widget src",
+    "./env LC_ALL=C rg Widget src", "rg Widget src | ./head",
+])
+def test_terminal_vetoes_slash_qualified_programs(load_plugin, source_repo, command):
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+def test_terminal_foreground_exec_stops_routing_but_not_validation(load_plugin, source_repo):
+    assert _terminal(load_plugin, source_repo, "exec cat src/main.py; rg Widget .") is None
+    assert _terminal(load_plugin, source_repo, "exec rg Widget src") == ("Widget", source_repo)
+    assert _inspect(load_plugin, source_repo, "exec cat src/main.py; rm x") is None
+    assert _inspect(load_plugin, source_repo, "exec cat src/main.py; cat missing") == (
+        "read", None, (source_repo / "src/main.py",),
+    )
+
+
+@pytest.mark.parametrize("prefix", ["exec cat src/main.py | head -5;", "exec cat src/main.py &"])
+def test_terminal_subshell_exec_does_not_stop_parent(load_plugin, source_repo, prefix):
+    assert _terminal(load_plugin, source_repo, f"{prefix} rg Widget src") == ("Widget", source_repo)
+
+
+@pytest.mark.parametrize("builtin", ["cd", "pushd"])
+def test_terminal_cdpath_requires_explicit_relative_or_absolute_path(load_plugin, source_repo, builtin):
+    environ = {"CDPATH": str(source_repo.parent / "elsewhere")}
+    assert _terminal(load_plugin, source_repo, f"{builtin} src; rg Widget .", environ=environ) is None
+    for operand in (".", "./src", "./src/..", str(source_repo / "src")):
+        assert _terminal(load_plugin, source_repo, f"{builtin} {operand}; rg Widget .", environ=environ) == (
+            "Widget", source_repo,
+        )
+
+
+@pytest.mark.parametrize("command", [
+    "cd cg_plugin/paths.py/..; rg Widget .", "cat cg_plugin/paths.py/.; rg Widget src",
+    "cat cg_plugin/paths.py/; rg Widget src", "rg Widget cg_plugin/paths.py/../paths.py",
+])
+def test_terminal_does_not_traverse_regular_files(load_plugin, source_repo, command):
+    (source_repo / "cg_plugin").mkdir()
+    (source_repo / "cg_plugin/paths.py").touch()
+    assert _inspect(load_plugin, source_repo, command) is None
+
+
+def test_terminal_tracks_logical_directory_changes_but_resolves_physical_anchors(load_plugin, source_repo):
+    physical = source_repo / "sub/dir"
+    physical.mkdir(parents=True)
+    (physical / "main.py").touch()
+    (source_repo / "bin_link").symlink_to(physical, target_is_directory=True)
+    assert _inspect(load_plugin, source_repo, "cd bin_link; cd ..; rg Widget src") == (
+        "search", "Widget", (source_repo / "src",),
+    )
+    assert _inspect(load_plugin, source_repo, "pushd bin_link; cat main.py") == (
+        "read", None, (physical / "main.py",),
+    )
+    assert _inspect(load_plugin, source_repo, "cd bin_link; rg Widget ..") is None
+
+
+@pytest.mark.parametrize("glob", [
+    "[", "a].py", "[z-a].py", "*.{py,js}", "@(*.py)", "!(*.py)", "*.jso[n]", "*.y*ml",
+    "*.e?v", ".env*", "[.]env*", "[c]onfig*", "[s]ettings.py", "*.p?", "conf*g.py", "*",
+])
+def test_terminal_vetoes_malformed_or_config_selecting_filters(load_plugin, source_repo, glob):
+    assert _terminal(load_plugin, source_repo, f"rg --glob '{glob}' Widget src") is None
+    assert _terminal(load_plugin, source_repo, f"grep -r --include='{glob}' Widget src") is None
+
+
+@pytest.mark.parametrize("filter_", ["head -n 1 -", "wc -l -", "cat -- -", "awk '{print $1}' -"])
+def test_terminal_accepts_one_explicit_stdin_operand_only_in_filters(load_plugin, source_repo, filter_):
+    assert _terminal(load_plugin, source_repo, f"rg Widget src | {filter_}") == ("Widget", source_repo)
+    assert _inspect(load_plugin, source_repo, f"rg Widget src | {filter_} -") is None
+    assert _inspect(load_plugin, source_repo, f"rg Widget src; {filter_}") is None
+
+
+def test_terminal_awk_print_handles_fields_and_long_invalid_whitespace(load_plugin, source_repo):
+    command = "rg Widget src | awk 'FNR >= 2 { print $1, NF, NR ; }'"
+    assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
+    assert _inspect(load_plugin, source_repo, "rg Widget src | awk '{print $1" + " " * 6000 + "x}'") is None
+    assert _inspect(load_plugin, source_repo, "rg Widget src | awk '{print\u00a0}'") is None
+
+
+@pytest.mark.parametrize("option", ["--signal=NotASignal", "-s NotASignal", "-s -1"])
+def test_terminal_vetoes_invalid_timeout_signal(load_plugin, source_repo, option):
+    assert _terminal(load_plugin, source_repo, f"timeout {option} 2s rg Widget src") is None
+
+
+@pytest.mark.parametrize("signal", ["TERM", "SIGTERM", "KILL", "SIGKILL", "HUP", "INT", "QUIT", "USR1", "USR2", "0"])
+def test_terminal_accepts_timeout_signal_names_and_numbers(load_plugin, source_repo, signal):
+    assert _terminal(load_plugin, source_repo, f"timeout --signal={signal} 2s rg Widget src") == (
+        "Widget", source_repo,
+    )
