@@ -1,4 +1,4 @@
-"""Classify a search_files / terminal call as a conservative symbol lookup.
+"""Inspect static terminal calls and classify conservative symbol lookups.
 
 The classifier inspects only the tool name, its arguments and the process
 environment. It never executes the search command, examines result metadata,
@@ -10,14 +10,13 @@ Re-exported here for dependency injection: ``find_indexed_repo``.
 """
 
 import re
-import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .paths import find_indexed_repo
 
-__all__ = ["SearchIntent", "classify_search", "find_indexed_repo"]
+__all__ = ["SearchIntent", "TerminalInspection", "classify_search", "find_indexed_repo", "inspect_terminal_call"]
 
 # A plain ASCII identifier. Full-match only; reject anything else as a
 # reliable single symbol. Do not label all identifier-shaped words as
@@ -36,22 +35,8 @@ _CONFIG_COMPONENTS = ("config", "configs", "settings", "docs")
 # every identifier-shaped word as reliably symbolic.
 _CONFIG_WORDS = {"env", "config", "configs", "settings", "docs"}
 
-# Allowed clustered short flags before the identifier.
-_GREP_SHORT_FLAGS = set("rRnwiHF")
-_RG_SHORT_FLAGS = set("nwiHF")
-
-# Allowed long forms.
-_LONG_FLAGS = {
-    "--line-number", "--fixed-strings", "--word-regexp", "--ignore-case",
-    "--with-filename", "--recursive", "--",
-}
-
 # 8 KiB bound on raw command text before any parsing.
 _MAX_COMMAND_BYTES = 8 * 1024
-
-# Shell control / expansion characters that disqualify a terminal command.
-_SHELL_REJECT_CHARS = set("|&;<>\n\r`\\#*?$(){}")
-
 
 class SearchIntent(NamedTuple):
     """An immutable description of a qualifying symbol search.
@@ -60,6 +45,14 @@ class SearchIntent(NamedTuple):
     """
     symbol: str
     repo: Path
+
+
+class TerminalInspection(NamedTuple):
+    """An immutable read/search candidate with existing, canonical anchors."""
+
+    kind: str
+    symbol: Optional[str]
+    anchors: tuple[Path, ...]
 
 
 def _is_config_text_name(name: str) -> bool:
@@ -187,201 +180,542 @@ def _canonical_repo(anchor, indexed_repo) -> Optional[Path]:
         return None
 
 
+
 # ---------------------------------------------------------------------------
-# terminal grep / rg
+# Static shell syntax (no expansion or execution)
 # ---------------------------------------------------------------------------
 
-
-def _reject_shell_chars(text: str) -> bool:
-    for ch in text:
-        if ch in _SHELL_REJECT_CHARS:
-            return True
-    return False
+_CONTINUING = {"|", "&&", "||"}
 
 
-def _is_local_path_operand(token: str) -> bool:
-    """A plain local path operand, not an option token or config/text path."""
-    if not token:
-        return False
-    if token.startswith("-"):
-        return False
-    if _is_config_text_name(Path(token).name) and token not in (".", ".."):
-        return False
-    if _path_has_config_component(token):
-        return False
-    return True
+class _Segment(NamedTuple):
+    argv: tuple[str, ...]
+    heredoc: bool
+    after: str
 
 
-def _split_flags_and_rest(tokens):
-    """Partition argv into (flags, positionals) honoring clustered short flags
-    and the standalone ``--`` separator. Returns None on disqualification."""
-    flags = []
-    rest = []
-    seen_double_dash = False
-    for index, token in enumerate(tokens):
-        if seen_double_dash:
-            rest.append(token)
+class _RawInclude(str):
+    """An unquoted wildcard allowed only inside a grep --include option."""
+
+
+def _skip_heredoc(text, pos, delimiter, strip_tabs, quoted):
+    parts = []
+    while pos < len(text):
+        end = text.find("\n", pos)
+        line = text[pos:] if end < 0 else text[pos:end]
+        pos = len(text) if end < 0 else end + 1
+        backslashes = len(line) - len(line.rstrip("\\"))
+        if not quoted and end >= 0 and backslashes % 2:
+            parts.append(line[:-1])
             continue
+        parts.append(line)
+        logical = "".join(parts)
+        if (logical.lstrip("\t") if strip_tabs else logical) == delimiter:
+            return pos
+        parts.clear()
+    raise ValueError("unterminated heredoc")
+
+
+def _scan_segments(text):
+    """Separate syntactic operators before quote removal loses that distinction."""
+    argv, word, pending, segments = [], [], [], []
+    quote = ""
+    started = quoted_word = raw_include = has_heredoc = False
+    awaiting = None
+
+    def finish_word():
+        nonlocal started, awaiting, quoted_word, raw_include
+        if started:
+            value = "".join(word)
+            if awaiting is None:
+                argv.append(_RawInclude(value) if raw_include else value)
+            else:
+                pending.append((value, awaiting == "<<-", quoted_word))
+                awaiting = None
+            word.clear()
+            started = quoted_word = raw_include = False
+
+    pos = 0
+    while pos < len(text):
+        ch = text[pos]
+        pos += 1
+        if ch == "\\" and quote != "'":
+            if pos == len(text):
+                raise ValueError("dangling escape")
+            other = text[pos]
+            if other == "\n":
+                pos += 1
+                continue
+            if not quote or other in '\\"$`':
+                ch = other
+                pos += 1
+                started = quoted_word = True
+                word.append(ch)
+                continue
+        if quote and ch == quote:
+            quote = ""
+        elif not quote and ch in "\"'":
+            quote = ch
+            started = quoted_word = True
+        elif quote:
+            if quote == '"' and awaiting is None and ch in "$`":
+                raise ValueError("active expansion")
+            word.append(ch)
+        elif ch == "#" and not started:
+            end = text.find("\n", pos)
+            pos = len(text) if end < 0 else end
+        elif ch in " \t":
+            finish_word()
+        elif ch in "\n;|&<>":
+            # A numeric word glued to '<' is an IO descriptor, not argv.
+            # Only the ordinary stdin heredoc syntax is supported.
+            if ch == "<" and started and not quoted_word and re.fullmatch(r"[0-9]+", "".join(word)):
+                raise ValueError("explicit input descriptor")
+            finish_word()
+            if awaiting is not None:
+                raise ValueError("missing heredoc delimiter")
+            if ch == "\n":
+                for metadata in pending:
+                    pos = _skip_heredoc(text, pos, *metadata)
+                pending.clear()
+                if not argv and not has_heredoc:
+                    continue
+            elif ch == "<" and text.startswith("<", pos):
+                pos += 1
+                awaiting = "<<"
+                if text.startswith("-", pos):
+                    pos += 1
+                    awaiting = "<<-"
+                has_heredoc = True
+                continue
+            elif ch in "<>":
+                raise ValueError("unsupported redirection")
+            elif ch in "&|" and text.startswith(ch, pos):
+                ch *= 2
+                pos += 1
+            if not argv:
+                raise ValueError("missing command")
+            segments.append(_Segment(tuple(argv), has_heredoc, ch))
+            argv.clear()
+            has_heredoc = False
+        else:
+            if ch in "()" or (awaiting is None and (
+                ch in "$`{}\r" or (ch == "~" and not started)
+            )):
+                raise ValueError("unsupported shell syntax")
+            if awaiting is None and ch in "*?[]":
+                if word[:10] != list("--include="):
+                    raise ValueError("unsupported pathname expansion")
+                raw_include = True
+            started = True
+            word.append(ch)
+    finish_word()
+    if pending or awaiting is not None or quote:
+        raise ValueError("unfinished shell syntax")
+    if argv:
+        segments.append(_Segment(tuple(argv), has_heredoc, ""))
+    elif segments and segments[-1].after in _CONTINUING:
+        raise ValueError("unfinished connector")
+    return segments
+
+
+def _pipelines(segments):
+    pipeline = []
+    for segment in segments:
+        pipeline.append(segment)
+        if segment.after != "|":
+            yield pipeline, segment.after
+            pipeline = []
+
+
+def _is_local_path_operand(token):
+    return bool(token and token != "-" and ":" not in token and not token.startswith("//"))
+
+
+def _directory_operand(body, cwd):
+    if body[:1] == ("--",):
+        body = body[1:]
+    if (len(body) != 1 or not _is_local_path_operand(body[0])
+            or body[0].startswith(("-", "+"))):
+        raise ValueError("not a literal directory change")
+    return _source_directory(cwd / body[0])
+
+
+def _source_directory(original):
+    target = original.resolve(strict=True)
+    if not target.is_dir():
+        raise ValueError("not a directory")
+    if _path_has_config_component(str(original)) or _path_has_config_component(str(target)):
+        raise ValueError("config directory")
+    return target
+
+
+_DECIMAL = re.compile(r"[0-9]+")
+_INTEGER = re.compile(r"[+-]?[0-9]+")
+_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?")
+_USER_GROUP = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.-]*|#[0-9]+|[0-9]+)")
+_LOCALE_VARIABLE = re.compile(r"(?:LANG|LANGUAGE|LC_[A-Z_]+)=.*")
+
+
+def _program(token):
+    if not _is_local_path_operand(token) or token.endswith("/") or isinstance(token, _RawInclude):
+        raise ValueError("not a local executable")
+    return Path(token).name
+
+
+def _option(argv, pos, flags, valued):
+    """Consume one long option or short cluster, plus any separate value."""
+    token = argv[pos]
+    pos += 1
+    options = []
+    if token.startswith("--"):
+        flag, equals, value = token.partition("=")
+        if not equals and flag in flags:
+            return pos, [(flag, None)]
+        if flag not in valued:
+            raise ValueError("unknown long option")
+        if not equals:
+            value = argv[pos]
+            pos += 1
+        return pos, [(flag, value)]
+    for offset, char in enumerate(token[1:], 2):
+        flag = "-" + char
+        if flag in valued:
+            value = token[offset:]
+            if not value:
+                value = argv[pos]
+                pos += 1
+            options.append((flag, value))
+            break
+        if flag not in flags:
+            raise ValueError("unknown short option")
+        options.append((flag, None))
+    return pos, options
+
+
+def _short(chars):
+    return {"-" + char for char in chars}
+
+
+# These options apply only to the wrapper, never to the wrapped command.
+_WRAPPERS = {
+    "env": (set(), {"-C": None, "--chdir": None}),
+    "timeout": ({"--foreground", "--preserve-status"}, {
+        "-k": _DURATION, "--kill-after": _DURATION, "-s": _USER_GROUP, "--signal": _USER_GROUP,
+    }),
+    "sudo": (set(), {"-u": _USER_GROUP, "--user": _USER_GROUP, "-g": _USER_GROUP, "--group": _USER_GROUP}),
+    "nice": (set(), {"-n": _INTEGER, "--adjustment": _INTEGER}),
+    "ionice": (set(), {"-c": re.compile(r"[0-3]"), "--class": re.compile(r"[0-3]"),
+                       "-n": re.compile(r"[0-7]"), "--classdata": re.compile(r"[0-7]")}),
+    "time": ({"-p"}, {}),
+    "command": (set(), {}),
+    "exec": (set(), {}),
+    "nohup": (set(), {}),
+    "builtin": (set(), {}),
+}
+_SHELL_WRAPPERS = {"time", "command", "builtin", "exec"}
+
+
+def _unwrap(argv, cwd):
+    """Return a program, its argv and its segment-local cwd, without PATH lookup."""
+    pos = 0
+    external = builtin = changes_shell = False
+    while True:
+        token = argv[pos]
+        program = _program(token)
+        pos += 1
+        if program not in _WRAPPERS:
+            if builtin and program not in {"cd", "pushd"}:
+                raise ValueError("not an allowlisted builtin")
+            if program in {"cd", "pushd"} and (external or changes_shell or token != program):
+                raise ValueError("not a foreground shell builtin")
+            return program, argv[pos:], cwd
+        if builtin or (program in {"command", "builtin", "exec"} and (external or program != token)):
+            raise ValueError("not a shell wrapper")
+        builtin = program == "builtin"
+        changes_shell |= program == "exec"
+        external |= program not in _SHELL_WRAPPERS or token != program
+        flags, valued = _WRAPPERS[program]
+        directory = None
+        while pos < len(argv) and argv[pos].startswith("-"):
+            if argv[pos] == "--":
+                pos += 1
+                break
+            if argv[pos] == "-":
+                raise ValueError("unsupported wrapper option")
+            pos, options = _option(argv, pos, flags, valued)
+            for flag, value in options:
+                if value is None:
+                    continue
+                validator = valued[flag]
+                if isinstance(value, _RawInclude):
+                    raise ValueError("pathname expansion in wrapper option")
+                if validator is None:
+                    if not _is_local_path_operand(value) or value.startswith("-"):
+                        raise ValueError("invalid env directory")
+                    directory = value
+                elif not validator.fullmatch(value):
+                    raise ValueError("invalid wrapper option value")
+        if directory is not None:
+            cwd = _directory_operand((directory,), cwd)
+        if program == "env":
+            while pos < len(argv) and _LOCALE_VARIABLE.fullmatch(argv[pos]):
+                pos += 1
+        if program == "timeout":
+            if not _DURATION.fullmatch(argv[pos]):
+                raise ValueError("invalid timeout duration")
+            pos += 1
+
+
+def _parse_options(argv, flags, valued, *, stop_at_operand=False, line_shorthand=False):
+    options, operands = [], []
+    pos = 0
+    while pos < len(argv):
+        token = argv[pos]
         if token == "--":
-            seen_double_dash = True
-            flags.append(token)
-            continue
-        if token.startswith("--"):
-            if token not in _LONG_FLAGS:
-                return None
-            flags.append(token)
-            continue
-        if token.startswith("-") and len(token) > 1:
-            # clustered short flags like -rn, -Rni; validated per-program below.
-            flags.append(token)
-            continue
-        rest.append(token)
-    return flags, rest
+            operands.extend(argv[pos + 1:])
+            break
+        if token != "-" and token.startswith("-"):
+            if line_shorthand and _DECIMAL.fullmatch(token[1:]):
+                options.append(("-n", token[1:]))
+                pos += 1
+            else:
+                pos, parsed = _option(argv, pos, flags, valued)
+                options.extend(parsed)
+        elif stop_at_operand:
+            operands.extend(argv[pos:])
+            break
+        else:
+            operands.append(token)
+            pos += 1
+    return options, operands
 
 
-def _validate_short_flags(flag_tokens, allowed):
-    for token in flag_tokens:
-        if token == "--" or token.startswith("--"):
-            continue
-        cluster = token[1:]
-        if not cluster:
-            return False
-        for ch in cluster:
-            if ch not in allowed:
-                return False
-    return True
+_GREP_FAMILY = {"grep", "egrep", "fgrep"}
+_SEARCH_FLAGS = _short("nwiHF") | {
+    "--line-number", "--fixed-strings", "--word-regexp", "--ignore-case", "--with-filename",
+}
+_RECURSIVE = {"-r", "-R", "--recursive"}
+_CONTEXT = {"-A", "-B", "-C", "--after-context", "--before-context", "--context"}
+_PATTERN = {"-e", "--regexp"}
+_SEARCH_OPTIONS = {
+    **{name: (_RECURSIVE, {"--include"}) for name in _GREP_FAMILY},
+    "rg": (set(), {"-g", "--glob"}),
+    "ag": ({"-r", "--recursive"}, set()),
+    "ack": ({"-r", "-R", "--recursive"}, set()),
+}
 
 
-def _classify_terminal(args, *, environ, getcwd, indexed_repo):
-    if not isinstance(args, Mapping):
+def _source_glob(value):
+    # Strip leading wildcard syntax for the frozen .env-prefix test as well.
+    literal = value.lstrip("*?")
+    return (bool(literal) and not value.startswith("!") and _is_simple_filename_glob(value)
+            and not _path_has_config_component(literal))
+
+
+def _terminal_search(program, body, cwd):
+    extra_flags, glob_flags = _SEARCH_OPTIONS[program]
+    options, operands = _parse_options(body, _SEARCH_FLAGS | extra_flags, _CONTEXT | _PATTERN | glob_flags)
+    patterns = []
+    recursive = False
+    for flag, value in options:
+        if isinstance(value, _RawInclude):
+            raise ValueError("pathname expansion in option operand")
+        if flag in _CONTEXT and not _DECIMAL.fullmatch(value):
+            raise ValueError("invalid context count")
+        if flag in glob_flags and not _source_glob(value):
+            raise ValueError("not a source filter")
+        if flag in _PATTERN:
+            patterns.append(value)
+        recursive |= flag in _RECURSIVE
+    if not patterns and operands:
+        patterns.append(operands.pop(0))
+    if len(patterns) != 1 or not _SYMBOL.fullmatch(patterns[0]) or patterns[0].lower() in _CONFIG_WORDS:
+        raise ValueError("not a single source symbol")
+    if not operands and program in _GREP_FAMILY and not recursive:
+        raise ValueError("implicit stdin")
+    return TerminalInspection("search", patterns[0], tuple(_target(p, cwd) for p in (operands or ["."])))
+
+
+# Script grammars are allowlists: no sed commands or awk actions that open
+# files, run commands, load code or redirect output can match these forms.
+_SED_PRINT = re.compile(r"[ \t]*(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?)?[pq][ \t]*")
+_AWK_PRINT = re.compile(
+    r"\s*(?:(?:NR|FNR)\s*(?:<=|>=|==|!=|<|>)\s*[0-9]+\s*)?"
+    r"\{\s*print(?:[ \t]+(?:\$[0-9]+|NR|FNR|NF)(?:\s*,\s*(?:\$[0-9]+|NR|FNR|NF))*)?\s*;?\s*\}\s*"
+)
+_LINE_RANGE = re.compile(r"(?:[0-9]+(?::[0-9]*)?|:[0-9]+)")
+_READER_OPTIONS = {
+    "cat": (_short("nb") | {"--number", "--number-nonblank"}, {}),
+    "head": (set(), {"-n": _DECIMAL, "--lines": _DECIMAL, "-c": _DECIMAL, "--bytes": _DECIMAL}),
+    "tail": (set(), {"-n": _DECIMAL, "--lines": _DECIMAL, "-c": _DECIMAL, "--bytes": _DECIMAL}),
+    "sed": ({"-n", "--quiet", "--silent"}, {"-e": _SED_PRINT, "--expression": _SED_PRINT}),
+    "awk": (set(), {"-F": re.compile(r"[^\x00\n]+")}),
+    "less": (_short("NS"), {}),
+    "more": (_short("ds"), {}),
+    "bat": ({"-n", "--number"}, {"--line-range": _LINE_RANGE, "-r": _LINE_RANGE}),
+    "nl": (set(), {"-b": re.compile(r"[atn]"), "-n": re.compile(r"(?:ln|rn|rz)"), "-w": _DECIMAL}),
+    "wc": (_short("lwmcL") | {"--lines", "--words", "--bytes", "--chars", "--max-line-length"}, {}),
+}
+_STDIN_FILTERS = {"head", "tail", "wc", "cat", "sed", "awk"}
+
+
+def _reader_operands(program, body):
+    flags, valued = _READER_OPTIONS[program]
+    options, operands = _parse_options(body, flags, valued, stop_at_operand=True,
+                                       line_shorthand=program in {"head", "tail"})
+    for flag, value in options:
+        if isinstance(value, _RawInclude) or (value is not None and not valued[flag].fullmatch(value)):
+            raise ValueError("invalid reader option value")
+    if program == "sed" and not any(flag in {"-e", "--expression"} for flag, _ in options):
+        if not operands or not _SED_PRINT.fullmatch(operands.pop(0)):
+            raise ValueError("unsupported sed script")
+    if program == "awk" and (not operands or not _AWK_PRINT.fullmatch(operands.pop(0))):
+        raise ValueError("unsupported awk script")
+    # A dash/plus-prefixed word after a positional may still be interpreted as
+    # an option (or an awk variable assignment); require explicit ./path there.
+    if any(p.startswith(("-", "+")) or (program == "awk" and "=" in p) for p in operands):
+        raise ValueError("ambiguous reader operand")
+    return operands
+
+
+def _target(operand, cwd):
+    original = cwd / operand
+    if (not _is_local_path_operand(operand) or _path_has_config_component(str(original))
+            or isinstance(operand, _RawInclude)):
+        raise ValueError("not a source target")
+    path = original.resolve(strict=True)
+    if _path_has_config_component(str(path)) or not (path.is_file() or path.is_dir()):
+        raise ValueError("not a source target")
+    return path
+
+
+def _run_pipeline(pipeline, cwd, asynchronous):
+    first = pipeline[0]
+    for stage in pipeline[1:]:
+        filter_name, filter_body, _ = _unwrap(stage.argv, cwd)
+        if (stage.heredoc or filter_name not in _STDIN_FILTERS
+                or _reader_operands(filter_name, filter_body)):
+            raise ValueError("not a stdin-only filter")
+    program, body, local = _unwrap(first.argv, cwd)
+    if program in {"cd", "pushd"}:
+        if first.heredoc or len(pipeline) != 1:
+            raise ValueError("unsupported directory change")
+        return _directory_operand(body, cwd), True, None
+    if program in {"echo", "printf"}:
+        if any(isinstance(p, _RawInclude) for p in body) or (
+            program == "printf" and any(p.startswith("-v") for p in body)
+        ):
+            raise ValueError("unsupported neutral command")
+        return cwd, None, None
+    if program == "cat" and first.heredoc and not _reader_operands(program, body):
+        return cwd, None, None
+    if first.heredoc:
+        raise ValueError("unsupported heredoc recipient")
+    if program in _SEARCH_OPTIONS:
+        candidate = _terminal_search(program, body, local)
+    elif program in _READER_OPTIONS and program != "wc":
+        operands = _reader_operands(program, body)
+        anchors = tuple(_target(p, local) for p in operands)
+        if not anchors or not all(path.is_file() for path in anchors):
+            raise ValueError("not a regular file read")
+        candidate = TerminalInspection("read", None, anchors)
+    else:
+        raise ValueError("unsupported command")
+    return cwd, None, None if asynchronous else candidate
+
+
+def _and_or_lists(segments):
+    chain = []
+    for pipeline, after in _pipelines(segments):
+        chain.append((pipeline, after))
+        if after not in {"&&", "||"}:
+            yield chain, after == "&"
+            chain = []
+
+
+def _scan_candidates(segments, cwd):
+    """Track success and failure cwd separately through each AND-OR list."""
+    for chain, asynchronous in _and_or_lists(segments):
+        success, failure = {cwd}, set()
+        before = "&&"
+        for pipeline, after in chain:
+            active = success if before == "&&" else failure
+            if active:
+                if len(active) != 1:
+                    raise ValueError("ambiguous working directory")
+                new, status, candidate = _run_pipeline(pipeline, next(iter(active)), asynchronous)
+                if before == "&&":
+                    success = set()
+                else:
+                    failure = set()
+                if status is not False:
+                    success.add(new)
+                if status is not True:
+                    failure.add(new)
+                if candidate is not None:
+                    yield candidate
+            before = after
+        if not asynchronous:
+            joined = success | failure
+            if len(joined) != 1:
+                raise ValueError("ambiguous working directory")
+            cwd = next(iter(joined))
+
+
+def inspect_terminal_call(args, *, environ, getcwd) -> Optional[TerminalInspection]:
+    """Inspect a static foreground terminal call; no index lookup is needed.
+
+    Prefer the first symbol to any plain read, retaining all canonical target
+    anchors in source order for callers that need to check repository scope.
+    """
+    if not isinstance(args, Mapping) or args.get("background"):
         return None
     command = args.get("command")
     if not isinstance(command, str):
         return None
-    if len(command.encode("utf-8", errors="replace")) > _MAX_COMMAND_BYTES:
-        return None
-    if not command.strip():
-        return None
-    # Reject shell control / expansion before shlex.
-    if _reject_shell_chars(command):
-        return None
-    # background must be falsy.
-    background = args.get("background", False)
-    if background:
-        return None
-
     try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-
-    program = tokens[0]
-    if program not in ("grep", "rg"):
-        return None
-
-    body = tokens[1:]
-    split = _split_flags_and_rest(body)
-    if split is None:
-        return None
-    flag_tokens, rest = split
-
-    allowed_flags = _GREP_SHORT_FLAGS if program == "grep" else _RG_SHORT_FLAGS
-    if not _validate_short_flags(flag_tokens, allowed_flags):
-        return None
-    # --recursive only valid for grep; rg has no --recursive in our allowlist.
-    if program == "rg" and "--recursive" in flag_tokens:
-        return None
-
-    # Identify the identifier and path operands in `rest`.
-    # The first non-flag positional that is a bare symbol is the pattern;
-    # subsequent positionals are path operands.
-    if not rest:
-        return None
-    pattern_token = rest[0]
-    operands = rest[1:]
-
-    if not _SYMBOL.fullmatch(pattern_token):
-        return None
-    if pattern_token.lower() in _CONFIG_WORDS:
-        return None
-
-    # Path operands: only plain local paths, existing after resolution.
-    # No targets means cwd for rg or recursive grep; otherwise reject.
-    if not operands:
-        # rg with no path searches cwd; recursive grep (-r/-R) searches cwd.
-        if program == "rg":
-            recursive = True
-        else:
-            recursive = any(
-                ("r" in t[1:] or "R" in t[1:]) for t in flag_tokens
-                if t != "--" and not t.startswith("--")
-            )
-            if not recursive:
-                return None
-        workdir = _terminal_workdir(args, environ, getcwd)
-        if workdir is None:
+        if (len(command) > _MAX_COMMAND_BYTES or len(command.encode("utf-8")) > _MAX_COMMAND_BYTES
+                or "\0" in command):
             return None
-        repo = _canonical_repo(workdir, indexed_repo)
-        if repo is None:
-            return None
-        return SearchIntent(pattern_token, repo)
+        segments = _scan_segments(command)
+        cwd = _terminal_workdir(args, environ, getcwd)
 
-    # Resolve operands relative to the terminal workdir; require each to be a
-    # local path and to produce the same indexed repo.
-    workdir = _terminal_workdir(args, environ, getcwd)
-    if workdir is None:
+        anchors = []
+        symbol = None
+        for candidate in _scan_candidates(segments, cwd):
+            anchors.extend(candidate.anchors)
+            if symbol is None:
+                symbol = candidate.symbol
+        if anchors:
+            return TerminalInspection("read" if symbol is None else "search", symbol, tuple(anchors))
+    except (ValueError, IndexError, TypeError, OSError, RuntimeError):
         return None
-    repos = set()
-    for operand in operands:
-        if not _is_local_path_operand(operand):
-            return None
-        resolved = _resolve_operand(operand, workdir)
-        if resolved is None:
-            return None
-        repo = _canonical_repo(resolved, indexed_repo)
-        if repo is None:
-            return None
-        repos.add(str(repo))
-    if len(repos) != 1:
+    return None
+
+
+def _classify_terminal(args, *, environ, getcwd, indexed_repo):
+    candidate = inspect_terminal_call(args, environ=environ, getcwd=getcwd)
+    if candidate is None or candidate.symbol is None:
         return None
-    return SearchIntent(pattern_token, Path(next(iter(repos))))
+    roots = {_canonical_repo(anchor, indexed_repo) for anchor in candidate.anchors}
+    if len(roots) == 1:
+        root = roots.pop()
+        if root is not None:
+            return SearchIntent(candidate.symbol, root)
+    return None
 
 
-def _terminal_workdir(args, environ, getcwd) -> Optional[Path]:
+def _terminal_workdir(args, environ, getcwd):
     raw = args.get("workdir")
+    override = Path(raw).expanduser() if raw else Path(".")
+    if override.is_absolute():
+        return _source_directory(override)
     base = environ.get("TERMINAL_CWD") if hasattr(environ, "get") else None
-    if base:
-        workdir = Path(base).expanduser()
-        if not workdir.is_absolute():
-            workdir = Path(getcwd()) / workdir
-    else:
-        workdir = Path(getcwd())
-    if raw:
-        raw_path = Path(raw).expanduser()
-        if not raw_path.is_absolute():
-            workdir = workdir / raw_path
-        else:
-            workdir = raw_path
-    try:
-        return workdir.resolve()
-    except OSError:
-        return None
-
-
-def _resolve_operand(operand, workdir) -> Optional[Path]:
-    path = Path(operand).expanduser()
-    if not path.is_absolute():
-        path = workdir / path
-    # Skip unresolvable / remote-looking paths rather than attributing them to
-    # a host checkout. Require the path to exist locally.
-    try:
-        if not path.exists():
-            return None
-        return path.resolve()
-    except OSError:
-        return None
+    workdir = Path(base).expanduser() if base else Path(getcwd())
+    if not workdir.is_absolute():
+        workdir = Path(getcwd()) / workdir
+    return _source_directory(workdir / override)
 
 
 def classify_search(tool_name, args, *, environ, getcwd, indexed_repo=find_indexed_repo):

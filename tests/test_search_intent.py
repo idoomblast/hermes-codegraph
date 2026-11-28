@@ -151,12 +151,12 @@ def test_terminal_accepts_plain_grep_and_rg_symbol_searches(
     ("rg load > out.txt", "redirect"),
     ("rg load 2> err.txt", "stderr redirect"),
     ("grep -rn load\nconfig src", "multiline"),
-    ("grep -rn load; echo x", "semicolon"),
+    ("grep -rn load; ; echo x", "malformed separator"),
     ("grep $(echo load) src", "command substitution"),
     ("grep load *.py", "globbing"),
     ("FOO=1 grep load src", "env prefix"),
     ("cd src && grep load", "cd"),
-    ("sudo grep load src", "sudo"),
+    ("sudo -s grep load src", "sudo shell mode"),
     ("find src -name x", "find"),
     ('grep -rn "load src', "malformed quotes"),
     ("grep -rn load.*config src", "regex"),
@@ -174,7 +174,6 @@ def test_terminal_accepts_plain_grep_and_rg_symbol_searches(
     ("rg load *.json", "json operand"),
     ("rg load src docs", "multiple roots"),
     ("echo load_config", "not grep/rg"),
-    ('grep -rn "load_config" src # comment', "comment"),
     ("grep -rn 'load' `pwd`", "backtick"),
     ("rg load\\ config src", "backslash escape"),
     ("rg --color=auto load src", "unknown flag"),
@@ -376,6 +375,7 @@ def test_classifier_makes_no_subprocess_calls(load_plugin, tmp_path, monkeypatch
         environ={"TERMINAL_CWD": str(repo)}, getcwd=lambda: str(tmp_path),
     )
     assert intent is not None
+    assert _terminal(load_plugin, repo, "rg Widget | head -10") == ("Widget", repo)
     assert calls == []
 
 
@@ -386,3 +386,229 @@ def test_unknown_tool_name_is_none(load_plugin, tmp_path):
         environ={"TERMINAL_CWD": str(repo)}, getcwd=lambda: str(tmp_path),
     )
     assert intent is None
+
+
+
+def _terminal(load_plugin, cwd, command, *, environ=None, **kwargs):
+    return _classify(load_plugin, "terminal", {"command": command, **kwargs},
+                     getcwd=lambda: cwd, environ=environ)
+
+
+def test_terminal_static_segments_follow_foreground_cwd(load_plugin, tmp_path, monkeypatch):
+    repo = _make_index(tmp_path)
+    spaced = _make_index(tmp_path, "my repo")
+    original = _make_index(tmp_path, "original")
+    child = _make_index(original)
+    for root in (repo, spaced, original, child):
+        (root / "src").mkdir()
+
+    def forbid_chdir(*args):
+        pytest.fail("classifier must not change process cwd")
+
+    monkeypatch.setattr(os, "chdir", forbid_chdir)
+    cases = [
+        ("cd 'my repo' && rg Widget src", {"TERMINAL_CWD": str(tmp_path)}, {}, spaced),
+        ("pushd ../repo; rg Widget src", {"TERMINAL_CWD": str(tmp_path)},
+         {"workdir": "original"}, repo),
+        ("rg Widget src", {"TERMINAL_CWD": str(tmp_path / "missing")},
+         {"workdir": str(repo)}, repo),
+        ("cd repo\nrg Widget src", {}, {}, child),
+        ("rg Widget src || grep -r Widget src", {}, {}, original),
+        ("cd repo || rg Widget src", {}, {}, None),
+        ("cd repo || rg Widget missing; rg Widget src", {}, {}, child),
+        ("cd repo & rg Widget src", {}, {}, original),
+        ("cd missing && rg Widget src", {}, {}, None),
+        ("cd $DEST; rg Widget src", {}, {}, None),
+        ("rg Widget src && cd repo; rg Widget src", {}, {}, None),
+    ]
+    for command, environ, fields, expected in cases:
+        result = _terminal(load_plugin, original, command, environ=environ, **fields)
+        assert result == (None if expected is None else ("Widget", expected)), command
+
+
+def test_terminal_segment_scanner_preserves_literals_and_skips_heredocs(load_plugin, tmp_path):
+    repo = _make_index(tmp_path)
+    (repo / "src").mkdir()
+    for name in ("space here|;&>.py", "|", ";", "&", ">", "x;y.py", "a\nb.py", "x#y.py"):
+        (repo / name).touch()
+    fake = 'cd other\nrm src\necho hi > out\n'
+    for command in (
+        "rg Widget 'space here|;&>.py' '|' ';' '&' '>' x\\;y.py 'a\nb.py' x#y.py",
+        'rg Wid\\\nget src # > rm',
+        f"cat <<'EOF'\n{fake}EOF\nrg Widget src",
+        f'cat <<-EOF\n{fake}\tEOF\nrg Widget src',
+        f"cat <<FIRST <<-'SECOND'\n{fake}FIRST\n{fake}\tSECOND\nrg Widget src",
+        f'cat <<EOF\njoined\\\nEOF\n{fake}E\\\nOF\nrg Widget src',
+    ):
+        assert _terminal(load_plugin, repo, command) == ("Widget", repo), command
+    for command in ("cat <<EOF\nrg Widget src", "cat <<\nrg Widget src",
+                    "rg Widget src &&", "rg Widget src | | head", "rg Widget src; 'oops",
+                    "rg Widget src; cat < src", "rg Widget src\0"):
+        assert _terminal(load_plugin, repo, command) is None, command
+
+
+def test_terminal_pipe_allows_only_read_only_stdin_filters(load_plugin, tmp_path):
+    repo = _make_index(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src/main.py").touch()
+    for suffix in ("| head -40 | tail -n 20 | wc -l", "|\n head -40"):
+        assert _terminal(load_plugin, repo, "rg Widget src " + suffix) == ("Widget", repo)
+    for suffix in ("| tee out", "| head -40 src/main.py", "> out | head", "| wc >> out",
+                   "| wc 2> out", "| wc &> out", "| tail -f", "| cd src"):
+        assert _terminal(load_plugin, repo, "rg Widget src " + suffix) is None
+    assert _terminal(load_plugin, repo, "head -40 src/main.py", background=True) is None
+
+
+def test_terminal_neutral_clause_and_comment(load_plugin, tmp_path):
+    repo = _make_index(tmp_path)
+    (repo / "src").mkdir()
+    assert _terminal(load_plugin, repo, "echo ok; rg Widget src # comment") == ("Widget", repo)
+
+
+@pytest.fixture
+def source_repo(tmp_path):
+    repo = _make_index(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src/main.py").touch()
+    return repo
+
+
+def _inspect(load_plugin, cwd, command, **kwargs):
+    return load_plugin("search_intent").inspect_terminal_call(
+        {"command": command, **kwargs}, environ={}, getcwd=lambda: cwd,
+    )
+
+
+@pytest.mark.parametrize("prefix", [
+    "env LC_ALL=C", "timeout -- 2s", "sudo -u user", "nice -n 5", "ionice -c 2 -n 3",
+    "time -p", "command --", "exec", "nohup", "env LC_ALL=C timeout 2s nice -n5",
+])
+def test_terminal_unwraps_allowlisted_wrappers_and_consumes_options(load_plugin, source_repo, prefix):
+    assert _terminal(load_plugin, source_repo, f"{prefix} rg Widget src") == ("Widget", source_repo)
+    assert _inspect(load_plugin, source_repo, f"{prefix} cat src/main.py").anchors == (
+        source_repo / "src/main.py",
+    )
+
+
+def test_terminal_wrappers_cwd_and_vetoes(load_plugin, source_repo):
+    parent = source_repo.parent
+    for prefix in ("env -C repo", "builtin cd repo &&"):
+        assert _terminal(load_plugin, parent, f"{prefix} rg Widget src") == ("Widget", source_repo)
+    result = _inspect(load_plugin, parent, "env -C repo rg Widget src; rg Another repo/src/main.py")
+    assert result == ("search", "Widget", (source_repo / "src", source_repo / "src/main.py"))
+    assert _inspect(load_plugin, parent, "env -C repo rg Widget src; rg Widget src") is None
+    for prefix in ("sudo -u", "env -C", "timeout --", "nice -n", "ionice -c", "command -v",
+                   "env -S", "time -o out", "builtin", "env RIPGREP_CONFIG_PATH=other"):
+        assert _terminal(load_plugin, source_repo, f"{prefix} rg Widget src") is None, prefix
+    assert _terminal(load_plugin, source_repo, "rg Widget src; env LC_ALL=C rm src") is None
+
+
+@pytest.mark.parametrize("command", [
+    "grep -A 3 -B2 -inC3 -n -r -i -w -F -H --include=*.py -eWidget src",
+    "egrep --recursive --regexp Widget", "fgrep -R -- Widget src",
+    "rg --glob '*.py' -n -- Widget src", "ag -in Widget", "ack -w Widget",
+    "rg Widget", "grep -r Widget", "grep -eWidget src -n",
+])
+def test_terminal_search_programs_parse_symbols_context_and_filters(load_plugin, source_repo, command):
+    assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
+
+
+@pytest.mark.parametrize("command", [
+    "rg -r Widget src", "grep -A -1 Widget src", "grep -A Widget src", "grep -f src/main.py src",
+    "rg -eWidget --regexp=Other src", "rg -eWidget -eWidget src", "rg -l Widget src",
+    "ag --count Widget src", "ack --unknown Widget src", "rg 'Widget.*' src", "grep Widget",
+    "rg --glob '*.Py' config src", "rg --glob *.py Widget src", "rg Widget src/*.py",
+])
+def test_terminal_search_vetoes_options_and_non_symbols(load_plugin, source_repo, command):
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+@pytest.mark.parametrize("reader", [
+    "sed -n '1,50p'", "cat", "head -40", "tail -n 20", "awk '{print $1}'",
+    "awk -F ':' 'NR <= 20 {print $1}'", "less", "more", "bat --line-range 1:50", "nl -ba",
+    "cat -n", "cat -b", "less -N", "less -S", "more -d", "more -s", "bat -n",
+    "nl -b a -n rz -w 5",
+])
+def test_terminal_read_programs_return_only_existing_safe_source_targets(load_plugin, source_repo, reader):
+    command = f"{reader} src/main.py"
+    result = _inspect(load_plugin, source_repo, command)
+    assert result == ("read", None, (source_repo / "src/main.py",))
+    with pytest.raises(AttributeError):
+        result.kind = "search"
+    assert _terminal(load_plugin, source_repo, command) is None
+    assert source_repo == load_plugin("search_intent").find_indexed_repo(result.anchors[0])
+
+
+@pytest.mark.parametrize("command", [
+    "sed -i 'p' src/main.py", "sed -ni.bak 'p' src/main.py", "sed --in-place=.bak p src/main.py",
+    "sed 'w out' src/main.py", "sed 'e rm x' src/main.py", "sed -f script src/main.py",
+    "sed 'r other' src/main.py", "tail -f src/main.py", "tail -F src/main.py",
+    "tail --follow=name src/main.py", "awk -f script src/main.py",
+    "awk '{system(\"ls\")}' src/main.py", "awk '{print | \"cat\"}' src/main.py",
+    "awk '{print > \"out\"}' src/main.py", "awk '{getline < \"in\"}' src/main.py",
+    "less -o out src/main.py", "less +!sh src/main.py", "less --use-color src/main.py",
+    "cat", "cat -", "head src", "nl -w src/main.py", "bat --config-file other src/main.py",
+])
+def test_terminal_read_vetoes_unsafe_or_implicit_reads(load_plugin, source_repo, command):
+    assert _inspect(load_plugin, source_repo, command) is None
+    assert _inspect(load_plugin, source_repo, f"rg Widget src; {command}") is None
+
+
+def test_terminal_rejects_mutation_config_ambiguous_roots_and_limits(load_plugin, source_repo):
+    repo = source_repo
+    other = _make_index(repo.parent, "other")
+    inner = repo / "nested"
+    inner.mkdir()
+    (inner / ".git").mkdir()
+    (inner / "main.py").touch()
+    for mutator in ("rm", "git", "python", "pytest", "ruff", "mv", "cp"):
+        for command in (mutator, f"{mutator}; rg Widget src", f"rg Widget src; {mutator}",
+                        f"rg Widget src; {mutator} &"):
+            assert _inspect(load_plugin, repo, command) is None, command
+    for name in ("x.ENV", "x.JSON", "x.YAML", "x.YML", "x.TOML", "x.INI", "x.CFG", "x.CONF",
+                 "x.MD", "x.TXT", ".EnV.local", "SETTINGS.py", "CoNfIgS.py"):
+        (repo / name).touch()
+        for command in (f"cat {name}", f"rg Widget src {name}", f"rg -g '*{name}' Widget src"):
+            assert _inspect(load_plugin, repo, command) is None, command
+    for name in ("CONFIG", "CONFIGS", "Settings", "Docs"):
+        (repo / name).mkdir()
+        (repo / name / "main.py").touch()
+        for command in (f"rg Widget {name}/main.py", f"rg {name} src"):
+            assert _inspect(load_plugin, repo, command) is None, command
+    (repo / "alias.py").symlink_to("CONFIG/main.py")
+    (repo / "host:remote").touch()
+    for command in ("rg ENV src", "rg Widget missing", "rg Widget host:remote", "cat alias.py",
+                    "rg Widget src alias.py", "rg --glob 'settings.py' Widget src"):
+        assert _inspect(load_plugin, repo, command) is None, command
+    assert _inspect(load_plugin, repo, "rg Widget nested/main.py").anchors == (inner / "main.py",)
+    assert _terminal(load_plugin, repo, "rg Widget nested/main.py") is None
+    assert _terminal(load_plugin, repo, f"rg Widget src; rg Other {other}") is None
+    assert _terminal(load_plugin, repo, f"cat src/main.py; rg Other {other}") is None
+    base = "rg Widget src #"
+    limit = base + "é" * ((8192 - len(base)) // 2)
+    limit += " " * (8192 - len(limit.encode()))
+    assert _terminal(load_plugin, repo, limit) == ("Widget", repo)
+    assert _terminal(load_plugin, repo, limit + "é") is None
+
+
+def test_terminal_distinguishes_literal_paths_from_raw_include_globs(load_plugin, source_repo):
+    name = "--include=*.py"
+    path = source_repo / name
+    path.touch()
+    assert _inspect(load_plugin, source_repo, f"rg Widget -- '{name}'").anchors == (path,)
+    assert _inspect(load_plugin, source_repo, f"rg Widget -- {name}") is None
+    assert _inspect(load_plugin, source_repo, f"echo {name}; rg Widget src") is None
+
+
+def test_terminal_rejects_original_config_scope_even_when_workdir_is_a_symlink(load_plugin, source_repo):
+    config = source_repo / "config"
+    config.mkdir()
+    (config / "link").symlink_to(source_repo / "src", target_is_directory=True)
+    assert _inspect(load_plugin, source_repo, "cat main.py", workdir="config/link") is None
+    assert _inspect(load_plugin, source_repo, "cd config/link; cat main.py") is None
+
+
+def test_terminal_inspection_prefers_first_symbol_and_keeps_anchor_order(load_plugin, source_repo):
+    result = _inspect(load_plugin, source_repo,
+                      "cat src/main.py; rg First src | sed -n '1,20p' | awk '{print $1}' | cat; rg Second .")
+    assert result == ("search", "First", (source_repo / "src/main.py", source_repo / "src", source_repo))
