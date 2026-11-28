@@ -74,3 +74,121 @@ def test_nearest_repo_does_not_cross_unindexed_nested_git_root(
     marker.parent.mkdir()
     marker.touch()
     assert find(file) == inner.resolve()
+
+
+def test_inspect_repo_distinguishes_scratch_unindexed_and_indexed(load_plugin, tmp_path):
+    paths = load_plugin("paths")
+    inspect_repo = paths.inspect_repo
+    find = paths.find_indexed_repo
+    RepoStatus = paths.RepoStatus
+
+    root = tmp_path / "workspace"
+    src = root / "src"
+    src.mkdir(parents=True)
+    source = src / "file.py"
+    source.touch()
+    targets = (src, source)
+
+    # Scratch with no markers -> None
+    for target in targets:
+        assert inspect_repo(target) is None
+        assert find(target) is None
+
+    # .codegraph alone without Git -> None
+    codegraph_dir = root / ".codegraph"
+    codegraph_dir.mkdir()
+    for target in targets:
+        assert inspect_repo(target) is None
+        assert find(target) is None
+
+    # DB-named directory without Git -> None
+    db_path = codegraph_dir / "codegraph.db"
+    db_path.mkdir()
+    for target in targets:
+        assert inspect_repo(target) is None
+        assert find(target) is None
+
+    # .git dir with DB-named directory -> unindexed
+    (root / ".git").mkdir()
+    for target in targets:
+        assert inspect_repo(target) == RepoStatus(root.resolve(), False)
+        assert find(target) is None
+
+    # .git dir with .codegraph alone -> unindexed
+    db_path.rmdir()
+    for target in targets:
+        assert inspect_repo(target) == RepoStatus(root.resolve(), False)
+        assert find(target) is None
+
+    # Replacing with DB file -> indexed
+    db_path.touch()
+    for target in targets:
+        assert inspect_repo(target) == RepoStatus(root.resolve(), True)
+        assert find(target) == root.resolve()
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_inspect_repo_uses_nearest_git_boundary_and_canonical_alias(
+    load_plugin, tmp_path, worktree,
+):
+    paths = load_plugin("paths")
+    inspect_repo = paths.inspect_repo
+    RepoStatus = paths.RepoStatus
+
+    parent = tmp_path / "parent"
+    parent_db = parent / ".codegraph" / "codegraph.db"
+    parent_db.parent.mkdir(parents=True)
+    parent_db.touch()
+
+    inner = parent / "inner"
+    src = inner / "src"
+    src.mkdir(parents=True)
+    file = src / "file.py"
+    file.touch()
+    git = inner / ".git"
+    if worktree:
+        git.write_text("gitdir: unused\n")
+    else:
+        git.mkdir()
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(inner, target_is_directory=True)
+
+    for target in (src, file, alias / "src", alias / "src" / "file.py"):
+        assert inspect_repo(target) == RepoStatus(inner.resolve(), False)
+
+    inner_db = inner / ".codegraph" / "codegraph.db"
+    inner_db.parent.mkdir()
+    inner_db.touch()
+
+    for target in (src, file, alias / "src", alias / "src" / "file.py"):
+        assert inspect_repo(target) == RepoStatus(inner.resolve(), True)
+
+
+def test_inspect_repo_preserves_index_without_git_marker(load_plugin, tmp_path):
+    paths = load_plugin("paths")
+    inspect_repo = paths.inspect_repo
+    find = paths.find_indexed_repo
+    RepoStatus = paths.RepoStatus
+
+    root = tmp_path / "db_only"
+    db = root / ".codegraph" / "codegraph.db"
+    db.parent.mkdir(parents=True)
+    db.touch()
+    src = root / "src"
+    src.mkdir()
+    file = src / "module.py"
+    file.touch()
+    missing = src / "missing.py"
+
+    for target in (src, file, missing):
+        assert inspect_repo(target) == RepoStatus(root.resolve(), True)
+        assert find(target) == root.resolve()
+
+    scratch = tmp_path / "scratch" / "nested"
+    scratch.mkdir(parents=True)
+    scratch_file = scratch / "note.txt"
+    scratch_file.touch()
+    for target in (scratch, scratch_file):
+        assert inspect_repo(target) is None
+        assert find(target) is None

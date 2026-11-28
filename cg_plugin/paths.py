@@ -1,6 +1,12 @@
 """Resolve tool paths without changing the process working directory."""
 
 from pathlib import Path
+from typing import NamedTuple
+
+
+class RepoStatus(NamedTuple):
+    root: Path
+    indexed: bool
 
 
 def _absolute(value, getcwd):
@@ -32,15 +38,22 @@ def has_index(directory):
     return (Path(directory) / ".codegraph" / "codegraph.db").is_file()
 
 
-def find_indexed_repo(anchor):
+def inspect_repo(anchor):
     directory = Path(anchor).expanduser().resolve()
     if directory.is_file():
         directory = directory.parent
     while directory != directory.parent:
         if has_index(directory):
-            return directory
+            return RepoStatus(directory, True)
         git = directory / ".git"
         if git.is_file() or git.is_dir():
-            break
+            return RepoStatus(directory, False)
         directory = directory.parent
+    return None
+
+
+def find_indexed_repo(anchor):
+    status = inspect_repo(anchor)
+    if status is not None and status.indexed:
+        return status.root
     return None
