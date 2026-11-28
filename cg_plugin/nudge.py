@@ -10,10 +10,11 @@ original result unchanged, with no annotation, log, or budget use.
 
 import json
 import logging
+import re
 import shutil
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 FIELD = "_codegraph_nudge"
 
@@ -25,6 +26,7 @@ _TIERS = (T1, T2, T3)
 _CAP = 3
 _DEFAULT_CAPACITY = 1024
 _TOMBSTONE_BITS = 65536
+_JSON_WHITESPACE = " \t\r\n"
 
 
 def _reject_constants(value):
@@ -111,10 +113,9 @@ class NudgePolicy:
         repo_key = str(repo)
         cache_key = (session_id, repo_key)
 
-        # Validate exactly one complete JSON object, dict, no existing field,
-        # and no recognizable unsuccessful/approval/background response.
-        parsed = self._validate_result(result)
-        if parsed is None:
+        # Validate the object and optional injector footer before using budget.
+        validated = self._validate_result(result)
+        if validated is None:
             return None
 
         # Tier selection + cap under the lock.
@@ -144,7 +145,7 @@ class NudgePolicy:
 
             # Construct the annotated JSON. Increment counters only after
             # construction succeeds.
-            replacement = self._insert_member(result, parsed, note)
+            replacement = self._insert_member(result, validated, note)
             if replacement is None:
                 return None
             entry.total += 1
@@ -189,16 +190,22 @@ class NudgePolicy:
 
     # -- helpers -----------------------------------------------------------
 
-    def _validate_result(self, result: str) -> Optional[Any]:
-        """Validate exactly one complete JSON object that is a dict, has no
-        ``_codegraph_nudge`` top-level field, and is not an
-        unsuccessful/approval/background response. Returns the parsed dict or
-        ``None``."""
+    def _validate_result(self, result: str) -> Optional[tuple[dict, int]]:
+        """Return an eligible JSON object and its absolute closing-brace index."""
+        start = len(result) - len(result.lstrip(_JSON_WHITESPACE))
+        decoder = json.JSONDecoder(parse_constant=_reject_constants)
         try:
-            parsed = json.loads(result, parse_constant=_reject_constants)
-        except (json.JSONDecodeError, ValueError, TypeError):
+            parsed, end = decoder.raw_decode(result, start)
+        except (ValueError, TypeError):
             return None
-        if not isinstance(parsed, dict):
+        close = end - 1
+        if not isinstance(parsed, dict) or result[close] != "}":
+            return None
+        # Only the exact injector header may follow the object; its body is opaque.
+        suffix = result[end:]
+        if suffix.strip(_JSON_WHITESPACE) and not re.match(
+            r"\A[ \t\r\n]*\n\n---\n\nInstructions from:", suffix
+        ):
             return None
         if FIELD in parsed:
             return None
@@ -213,27 +220,15 @@ class NudgePolicy:
         exit_code = parsed.get("exit_code")
         if isinstance(exit_code, int) and exit_code not in (0, 1):
             return None
-        # Ensure exactly one complete object (no trailing content).
-        decoder = json.JSONDecoder()
-        text = result.lstrip()
-        try:
-            obj, end = decoder.raw_decode(text)
-        except (json.JSONDecodeError, ValueError):
-            return None
-        if text[end:].strip():
-            return None
-        if obj != parsed:
-            return None
-        return parsed
+        return parsed, close
 
     @staticmethod
-    def _insert_member(result: str, parsed: Any, note: str) -> Optional[str]:
-        """Insert ``"_codegraph_nudge": <note>`` before the closing brace,
-        serializing only the new string value. Returns the new string or
-        ``None``."""
+    def _insert_member(result: str, validated: tuple[dict, int], note: str,
+                       field: str = FIELD) -> Optional[str]:
+        """Splice an internal field before the brace, serializing only its value."""
         try:
-            close = len(result.rstrip(" \t\r\n")) - 1
-            member = f'"{FIELD}": ' + json.dumps(note)
+            parsed, close = validated
+            member = f'"{field}": ' + json.dumps(note)
             return result[:close] + (", " if parsed else "") + member + result[close:]
         except Exception:
             return None

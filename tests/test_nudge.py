@@ -11,6 +11,7 @@ T2 = "Prefer codegraph in query mode for the next symbol lookup in this repo."
 T3 = "Use codegraph in query mode for indexed symbols; use read_file for full-file context."
 TIERS = [T1, T2, T3]
 FIELD = "_codegraph_nudge"
+_FOOTER_HEADER = "\n\n---\n\nInstructions from:"
 
 
 class FakeIntent:
@@ -86,6 +87,36 @@ def test_empty_object_insertion_boundary(load_plugin):
     assert json.loads(annotated) == {FIELD: T1}
     # no leading comma for empty object
     assert '", " ' + FIELD not in annotated
+
+
+@pytest.mark.parametrize("object_text", [
+    "{}",
+    "{ \t\r\n  }",
+    ' \t\r\n{"nested": {"braces": "}{", "escaped": "\\\"\\t\\u00e9", '
+    '"unicode": "café"}, "rows": [{"n": 1}]}',
+], ids=["empty", "interior-whitespace", "nested"])
+@pytest.mark.parametrize("padding", ["", " \t\r\n  "], ids=["exact", "padded"])
+def test_inserts_before_first_object_close_preserving_agents_footer_bytes(
+    load_plugin, object_text, padding,
+):
+    footer = (
+        _FOOTER_HEADER + ' /repo/AGENTS.md\nExample: {"clé": "{value}"}  \r\n'
+        + _FOOTER_HEADER + " /repo/src/AGENTS.md\nKeep braces } { and spaces   \r\n \t"
+    )
+    original = json.loads(object_text)
+    result = object_text + padding + footer
+    annotated = _fire(_policy(load_plugin), "s1", result=result)
+    assert annotated is not None
+
+    decoded, end = json.JSONDecoder().raw_decode(annotated, len(object_text) - len(
+        object_text.lstrip(" \t\r\n")
+    ))
+    assert decoded == {**original, FIELD: T1}
+    close = len(object_text) - 1
+    insertion = (", " if original else "") + f'"{FIELD}": ' + json.dumps(T1)
+    assert annotated[close:end - 1] == insertion
+    assert annotated[:close].encode("utf-8") == result[:close].encode("utf-8")
+    assert annotated[end - 1:].encode("utf-8") == result[close:].encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +200,52 @@ def test_string_mentioning_field_name_inside_value_does_not_count(load_plugin):
     )
     assert annotated is not None
     assert json.loads(annotated)[FIELD] == T1
+
+
+@pytest.mark.parametrize("result", [
+    pytest.param('{} {"second": true}', id="second-object"),
+    pytest.param('{} {"second": true}' + _FOOTER_HEADER, id="second-object-before-footer"),
+    pytest.param("{}\nextra prose", id="prose"),
+    pytest.param("{}\nextra prose" + _FOOTER_HEADER, id="prose-before-footer"),
+    pytest.param("{}\n\n---\n\nInstruction from:", id="misspelled-header"),
+    pytest.param("{}\n\n---\n\nInstructions from :", id="changed-colon-boundary"),
+    pytest.param("{}\n\n----\n\nInstructions from:", id="changed-separator"),
+    pytest.param("{}\n---\n\nInstructions from:", id="missing-leading-newline"),
+    pytest.param("{}\n\n---\nInstructions from:", id="missing-header-newline"),
+    pytest.param("{}\r\n\r\n---\r\n\r\nInstructions from:", id="crlf-separator"),
+    pytest.param("{}\u00a0" + _FOOTER_HEADER, id="non-json-padding"),
+    pytest.param("{}\v", id="non-json-trailing-whitespace"),
+    pytest.param("\v{}" + _FOOTER_HEADER, id="non-json-leading-whitespace"),
+    pytest.param("\ufeff{}" + _FOOTER_HEADER, id="bom"),
+    pytest.param('{"number":NaN}' + _FOOTER_HEADER, id="nan"),
+    pytest.param('{"number":Infinity}' + _FOOTER_HEADER, id="infinity"),
+    pytest.param('{"number":-Infinity}' + _FOOTER_HEADER, id="negative-infinity"),
+    pytest.param('{"number":+Infinity}' + _FOOTER_HEADER, id="explicit-positive-infinity"),
+    pytest.param("[{}]" + _FOOTER_HEADER, id="array"),
+    pytest.param('{"match":}' + _FOOTER_HEADER, id="malformed"),
+    pytest.param('{"matches": []', id="truncated"),
+    pytest.param(json.dumps({FIELD: "existing"}) + _FOOTER_HEADER, id="already-annotated"),
+    pytest.param('{"error":"boom"}' + _FOOTER_HEADER, id="error"),
+    pytest.param('{"success":false}' + _FOOTER_HEADER, id="unsuccessful"),
+    pytest.param('{"approval_required":true}' + _FOOTER_HEADER, id="approval"),
+    pytest.param('{"blocked":true}' + _FOOTER_HEADER, id="blocked"),
+    pytest.param('{"running":true}' + _FOOTER_HEADER, id="background"),
+    pytest.param('{"exit_code":2}' + _FOOTER_HEADER, id="exit-code"),
+])
+def test_rejects_non_injector_suffixes_and_nonstandard_json_without_budget(
+    load_plugin, caplog, result,
+):
+    policy = _policy(load_plugin)
+    with caplog.at_level(logging.DEBUG, logger="cg-test"):
+        assert _fire(policy, "s1", tool="terminal", args={"command": "rg x src"},
+                     result=result) is None
+        assert not caplog.records
+        # Mentioning the header in a JSON string value does not create a footer.
+        valid = {"note": _FOOTER_HEADER}
+        annotated = _fire(policy, "s1", result=json.dumps(valid))
+    assert json.loads(annotated) == {**valid, FIELD: T1}
+    record, = caplog.records
+    assert (record.event, record.tier) == ("nudge_fired", 1)
 
 
 # ---------------------------------------------------------------------------

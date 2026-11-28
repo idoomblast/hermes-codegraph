@@ -248,6 +248,48 @@ def test_inner_wrapper_returning_json_plus_prose_is_passed_through_by_codegraph(
     assert out is json_plus_prose
 
 
+@pytest.mark.parametrize("inject_inside", [True, False], ids=["inner", "later"])
+def test_inner_agents_footer_survives_and_later_transform_gets_valid_json(
+    load_plugin, inject_inside,
+):
+    module = _nudge_module(load_plugin)
+    cg_wrap = module.make_tool_execution_middleware(_policy(load_plugin))
+    args = {"pattern": "load_config", "path": "src"}
+    downstream = ' {"matches":[{"path":"src/café.py","line":1}]} \r\n'
+    footer = '\n\n---\n\nInstructions from: /repo/src/AGENTS.md\nExample: {"clé": 1}  \r\n'
+    dispatched = []
+
+    def dispatch(forwarded_args):
+        assert forwarded_args is args
+        assert forwarded_args == {"pattern": "load_config", "path": "src"}
+        dispatched.append(forwarded_args)
+        return downstream
+
+    def inner(forwarded_args):
+        return dispatch(forwarded_args) + footer
+
+    expected_object = {**json.loads(downstream), FIELD: T1}
+
+    def later_transform(result):
+        assert json.loads(result) == expected_object
+        return result + footer
+
+    out = cg_wrap(tool_name="search_files", args=args,
+                  next_call=inner if inject_inside else dispatch,
+                  session_id="s", tool_call_id="t")
+    if not inject_inside:
+        out = later_transform(out)
+
+    close = downstream.index(']}') + 1
+    member = f', "{FIELD}": ' + json.dumps(T1)
+    expected = downstream[:close] + member + downstream[close:] + footer
+    assert out.encode("utf-8") == expected.encode("utf-8")
+    assert json.loads(out[:-len(footer)]) == expected_object
+    assert out.count(f'"{FIELD}"') == 1
+    assert len(dispatched) == 1
+    assert args == {"pattern": "load_config", "path": "src"}
+
+
 # ---------------------------------------------------------------------------
 # root-anchor injector regression (test-local stub, not the real plugin)
 # ---------------------------------------------------------------------------
