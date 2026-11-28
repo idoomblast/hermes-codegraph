@@ -105,27 +105,17 @@ def _string_or_none(value) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
-def _classify_search_files(args, *, environ, getcwd, indexed_repo):
-    """Return a SearchIntent for a conservative search_files symbol lookup."""
-    if not isinstance(args, Mapping):
-        return None
-
+def _search_files_symbol(args):
     pattern = args.get("pattern")
-    if not isinstance(pattern, str):
-        return None
-    if not _SYMBOL.fullmatch(pattern):
-        return None
-    # Reject known config-only words even though they match the symbol grammar.
-    if pattern.lower() in _CONFIG_WORDS:
-        return None
+    if (isinstance(pattern, str) and _SYMBOL.fullmatch(pattern)
+            and pattern.lower() not in _CONFIG_WORDS
+            and args.get("target", "content") == "content"
+            and args.get("output_mode", "content") in ("content", None)):
+        return pattern
+    return None
 
-    target = args.get("target", "content")
-    if target != "content":
-        return None
-    output_mode = args.get("output_mode", "content")
-    if output_mode not in ("content", None):
-        return None
 
+def _search_files_path(args):
     # path defaults to "."; reject config/text-only paths and globs.
     raw_path = args.get("path", ".")
     if raw_path is None:
@@ -144,18 +134,61 @@ def _classify_search_files(args, *, environ, getcwd, indexed_repo):
         if _is_config_text_name(file_glob):
             return None
 
-    # Resolve the search anchor relative to TERMINAL_CWD / process cwd.
+    return raw_path
+
+
+def _classify_search_files(args, *, environ, getcwd, indexed_repo):
+    """Return a SearchIntent for a conservative search_files symbol lookup."""
+    if not isinstance(args, Mapping):
+        return None
+    symbol = _search_files_symbol(args)
+    raw_path = _search_files_path(args)
+    if symbol is None or raw_path is None:
+        return None
     anchor = _resolve_anchor(raw_path, environ, getcwd)
     if anchor is None:
         return None
     repo = _canonical_repo(anchor, indexed_repo)
     if repo is None:
         return None
-    return SearchIntent(pattern, repo)
+    return SearchIntent(symbol, repo)
 
 
-def _resolve_anchor(path_text, environ, getcwd) -> Optional[Path]:
+def inspect_search_files_call(args, *, environ, getcwd, check_target):
+    """Return the existing source anchor and optional symbol for a safe search."""
+    if not isinstance(args, Mapping):
+        return None
+    pattern = args.get("pattern")
+    target = args.get("target", "content")
+    if (not isinstance(pattern, str) or not pattern.strip() or "\0" in pattern
+            or pattern.strip().lower() in _CONFIG_WORDS
+            or _is_config_text_name(pattern.strip())
+            or target not in ("content", "files")
+            or args.get("output_mode") not in (None, "content", "files_only", "count")):
+        return None
+    if target == "files" and (not _is_simple_filename_glob(pattern)
+                              or _path_has_config_component(pattern)):
+        return None
+    raw_path = _search_files_path(args)
+    file_glob = args.get("file_glob")
+    if (raw_path is None or "\0" in raw_path
+            or file_glob and ("\0" in file_glob or file_glob.lower() in _CONFIG_WORDS
+                              or _path_has_config_component(file_glob))):
+        return None
+    anchor = _resolve_anchor(raw_path, environ, getcwd, check_target=check_target)
+    return anchor, _search_files_symbol(args)
+
+
+def _resolve_anchor(path_text, environ, getcwd, *, check_target=None) -> Optional[Path]:
+    operand = os.path.expanduser(path_text)
     base = environ.get("TERMINAL_CWD") if hasattr(environ, "get") else None
+    if check_target is not None:
+        if not os.path.isabs(operand):
+            workdir = os.path.expanduser(base) if base else getcwd()
+            if not os.path.isabs(workdir):
+                workdir = os.path.join(getcwd(), workdir)
+            operand = os.path.join(workdir, operand or ".")
+        return resolve_source_target(operand, check_target=check_target)
     if base:
         anchor = Path(base).expanduser()
         if not anchor.is_absolute():
@@ -656,13 +689,26 @@ def _physical_operand(cwd, operand):
     return os.path.join(cwd.physical, operand)
 
 
-def _target(operand, cwd):
-    original = _physical_operand(cwd, operand)
+def resolve_source_target(original, *, file_only=False, check_target=None):
+    """Verify the spelling before resolving, without guessing from missing paths."""
+    if _path_has_config_component(original):
+        raise ValueError("not a source target")
     mode = os.stat(original).st_mode
     path = Path(original).resolve(strict=True)
-    if _path_has_config_component(str(path)) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+    if (_path_has_config_component(str(path))
+            or not (stat.S_ISREG(mode) or (not file_only and stat.S_ISDIR(mode)))):
         raise ValueError("not a source target")
+    if check_target is not None:
+        check_target(original, path)
     return path
+
+
+def _target(operand, cwd, kind, check_target):
+    original = _physical_operand(cwd, operand)
+    if check_target is not None:
+        # The policy needs the spelling as well as the resolved path.
+        original = os.path.join(cwd.logical, operand)
+    return resolve_source_target(original, file_only=(kind == "read"), check_target=check_target)
 
 
 _PRINTF_CONVERSION = re.compile(r"%(?:%|[-+ #0]*(?:[1-9][0-9]*)?(?:\.[0-9]+)?[bcsdiouxXeEfFgGaAq])")
@@ -731,7 +777,7 @@ def _validate_pipeline(pipeline, cdpath):
     return _Pipeline(kind, symbol, operands, directories, replaces_shell)
 
 
-def _run_pipeline(pipeline, cwd):
+def _run_pipeline(pipeline, cwd, check_target):
     local = cwd
     for i, directories in enumerate(pipeline.directories):
         stage_cwd = cwd
@@ -743,9 +789,7 @@ def _run_pipeline(pipeline, cwd):
         return _change_directory(cwd, pipeline.operands[0]), True, None
     if pipeline.kind == "neutral":
         return cwd, None, None
-    anchors = tuple(_target(p, local) for p in pipeline.operands)
-    if pipeline.kind == "read" and not all(path.is_file() for path in anchors):
-        raise ValueError("not a regular file read")
+    anchors = tuple(_target(p, local, pipeline.kind, check_target) for p in pipeline.operands)
     return cwd, None, TerminalInspection(pipeline.kind, pipeline.symbol, anchors)
 
 
@@ -758,7 +802,7 @@ def _and_or_lists(segments, cdpath):
             chain = []
 
 
-def _scan_candidates(chains, cwd):
+def _scan_candidates(chains, cwd, check_target):
     """Track success and failure cwd separately through each AND-OR list."""
     for chain, asynchronous in chains:
         if cwd is None:
@@ -770,7 +814,7 @@ def _scan_candidates(chains, cwd):
             if active:
                 if len(active) != 1:
                     raise ValueError("ambiguous working directory")
-                new, status, candidate = _run_pipeline(pipeline, next(iter(active)))
+                new, status, candidate = _run_pipeline(pipeline, next(iter(active)), check_target)
                 if before == "&&":
                     success = set()
                 else:
@@ -792,7 +836,7 @@ def _scan_candidates(chains, cwd):
             cwd = next(iter(joined), None)
 
 
-def inspect_terminal_call(args, *, environ, getcwd) -> Optional[TerminalInspection]:
+def inspect_terminal_call(args, *, environ, getcwd, check_target=None) -> Optional[TerminalInspection]:
     """Inspect a static foreground terminal call; no index lookup is needed.
 
     Prefer the first symbol to any plain read, retaining all canonical target
@@ -814,7 +858,7 @@ def inspect_terminal_call(args, *, environ, getcwd) -> Optional[TerminalInspecti
 
         anchors = []
         symbol = None
-        for candidate in _scan_candidates(chains, cwd):
+        for candidate in _scan_candidates(chains, cwd, check_target):
             anchors.extend(candidate.anchors)
             if symbol is None:
                 symbol = candidate.symbol

@@ -155,7 +155,7 @@ def host(monkeypatch):
     return SimpleNamespace(toolsets=toolsets, model_tools=model_tools)
 
 
-def test_registers_one_callable_after_memory_and_keeps_eager_tool(load_plugin, host):
+def test_registers_one_callable_after_memory_and_keeps_eager_tool(load_plugin, host, tmp_path):
     plugin = load_plugin()
     ctx = PromptContext()
 
@@ -165,11 +165,63 @@ def test_registers_one_callable_after_memory_and_keeps_eager_tool(load_plugin, h
     assert len(ctx.prompt_sections) == 1
     section = ctx.prompt_sections[0]
     assert section["id"] == "codegraph.index-hint"
-    assert section["content"] is load_plugin("prompt").render_index_hint
     assert callable(section["content"])
+    repo = mark_indexed(tmp_path / "repo")
+    assert section["content"](session_info(str(repo))) == "\n".join(HINT_LINES)
     assert section["position"] == "after_memory"
     assert section["max_chars"] == 400
     assert "codegraph" in host.toolsets._HERMES_CORE_TOOLS
+
+
+@pytest.mark.parametrize("git_file", [False, True])
+@pytest.mark.parametrize("alias_first", [False, True])
+@pytest.mark.parametrize("profile", ["explorer", "reviewer", "plan-reviewer", "librarian",
+                                     "oracle", "ordinary"])
+def test_unindexed_git_prompt_is_status_only_deduped_per_session_root(
+    load_plugin, tmp_path, monkeypatch, git_file, alias_first, profile,
+):
+    prompt = load_plugin("prompt")
+    parent = mark_indexed(tmp_path / "parent")
+    child = parent / "child"
+    subdir = child / "src"
+    subdir.mkdir(parents=True)
+    git = child / ".git"
+    if git_file:
+        git.write_text("gitdir: /example/worktrees/child\n")
+    else:
+        git.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(child, target_is_directory=True)
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    scratch = tmp_path / "scratch"
+    (scratch / ".codegraph" / "codegraph.db").mkdir(parents=True)
+    before = set(tmp_path.rglob("*"))
+    state = load_plugin("nudge").AdvisoryState()
+
+    def render(cwd, sid="private-session", **kwargs):
+        info = {"cwd": cwd, "session_id": sid, "profile_name": profile}
+        return prompt.render_index_hint(info, advisory_state=state, **kwargs)
+
+    first, second = (alias / "src", subdir) if alias_first else (subdir, alias / "src")
+    for invalid in (None, "", "relative", str(tmp_path / "missing"), str(git) + "\0",
+                    str(scratch), str(scratch / ".codegraph"), str(parent / ".codegraph")):
+        assert render(invalid) == ""
+    assert render(str(first), None) == ""
+    with monkeypatch.context() as mp:
+        def failing_probe(*args):
+            raise OSError("probe failed")
+
+        mp.setattr(prompt, "inspect_repo", failing_probe)
+        assert render(str(first)) == ""
+    hint = render(str(first))
+    assert 0 < len(hint) < 400
+    assert "no CodeGraph index" in hint and "native search and read" in hint
+    assert all(token not in hint.lower() for token in ("codegraph init", profile, "private-session"))
+    assert render(str(first)) == render(str(second)) == render(str(child)) == ""
+    assert render(str(second), "new-session") == render(str(other)) == hint
+    assert render(str(parent)) == render(str(parent)) == "\n".join(HINT_LINES)
+    assert set(tmp_path.rglob("*")) == before
 
 
 def test_refused_tool_registration_does_not_advertise_prompt_section(load_plugin, host):

@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -24,8 +25,9 @@ class FakeIntent:
 
 def _policy(load_plugin, **kw):
     module = load_plugin("nudge")
+    repo = kw.pop("repo", "/repo")
     defaults = dict(
-        classifier=lambda *a, **k: FakeIntent("load_config", kw.pop("repo", "/repo")),
+        classifier=lambda *a, **k: FakeIntent("load_config", repo),
         which=lambda name: "/bin/codegraph",
         logger=logging.getLogger("cg-test"),
     )
@@ -45,6 +47,359 @@ def _search_result(*, distinctive=False):
 
 def _term_result():
     return '{"cwd":"/repo","output":"src/a.py:1:load_config","exit_code":0}'
+
+
+def test_resolve_profile_name_prioritizes_session_context_then_environment(load_plugin):
+    module = load_plugin("nudge")
+    resolve = module.resolve_profile_name
+    env = {"HERMES_PROFILE": " ORACLE "}
+    context = {"profile_name": " Reviewer ", "profile": "librarian"}
+    assert resolve({"profile_name": " EXPLORER "}, context, environ=env) == "explorer"
+    assert resolve({"profile_name": 42}, context, environ=env) == "reviewer"
+    assert resolve({"profile_name": " "}, {**context, "profile_name": []}, environ=env) == "librarian"
+    assert resolve({}, {"profile": "\t"}, environ=env) == "oracle"
+    assert resolve(None, None, environ={"HERMES_PROFILE": False}) is None
+    for profile in ("explorer", "reviewer", "plan-reviewer", "librarian", "oracle"):
+        for info, ctx, environ in (
+            ({"profile_name": profile}, {}, {}), ({}, {"profile_name": profile}, {}),
+            ({}, {"profile": profile}, {}), ({}, {}, {"HERMES_PROFILE": profile}),
+        ):
+            name = resolve(info, ctx, environ=environ)
+            assert name == profile
+            notice = module.format_unindexed_notice(name)
+            assert "codegraph init" not in notice.lower()
+            assert profile not in notice.lower()
+    for profile in (None, "unknown-profile"):
+        assert "codegraph init" not in module.format_unindexed_notice(profile).lower()
+
+
+def test_passive_seen_state_is_bounded_atomic_and_not_reset(load_plugin, tmp_path):
+    module = load_plugin("nudge")
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    a, b, collide = (("s", str(repo)), ("s", "/r2"), ("s", "/r3"))
+    state = module.AdvisoryState(capacity=1, key_hash=_SlotHash({a: 3, b: 4, collide: 3}))
+    render = load_plugin("prompt").render_index_hint
+    info = {"cwd": str(repo), "session_id": "s"}
+    assert render(info, advisory_state=state)
+    db = repo / ".codegraph" / "codegraph.db"
+    db.parent.mkdir()
+    db.touch()
+    assert render(info, advisory_state=state).startswith("This repository has a CodeGraph index.")
+    assert state.seen("observed_startup", a)
+
+    kind = "indexed_passive"
+    assert not state.emit_once(kind, a, lambda: "")
+    with pytest.raises(RuntimeError):
+        def fail():
+            raise RuntimeError("build failed")
+
+        state.emit_once(kind, a, fail)
+    builds = []
+    barrier = threading.Barrier(4, timeout=5)
+
+    def build():
+        builds.append(True)
+        return "hint"
+
+    def worker(_):
+        barrier.wait()
+        return state.emit_once(kind, a, build)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert [result for result in pool.map(worker, range(4)) if result] == ["hint"]
+    assert builds == [True]
+    policy = _policy(load_plugin, repo=str(repo), advisory_state=state, capacity=1)
+    assert _tier_of(_fire(policy, "s")) == T1
+    policy.reset_session("s")
+    assert _tier_of(_fire(policy, "s")) == T1
+    assert not state.emit_once(kind, a, build)
+    assert state.emit_once(kind, b, build) == "hint"
+    assert not state.emit_once(kind, a, build)
+    assert not state.emit_once(kind, collide, build)
+    assert not state.emit_once(kind, b, build)
+    assert builds == [True, True]
+    assert state.seen("unindexed_notice", a) and state.seen("observed_startup", a)
+
+
+def test_splice_serializes_member_name(load_plugin):
+    policy = _policy(load_plugin)
+    field = 'quote" and tab\t'
+    replacement = policy._insert_member("{}", ({}, 1), "note", field)
+    assert json.loads(replacement) == {field: "note"}
+
+
+HINT_FIELD = "_codegraph_hint"
+
+
+def _source_file(repo, *, indexed=True, git=True):
+    source = repo / "src" / "main.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(f"class Widget: pass  # {repo.name}\n")
+    if git:
+        (repo / ".git").mkdir()
+    if indexed:
+        (repo / ".codegraph").mkdir()
+        (repo / ".codegraph" / "codegraph.db").touch()
+    return source
+
+
+def _dispatch(wrap, tool, args, original, **context):
+    calls = []
+    saved = dict(args)
+
+    def downstream(forwarded):
+        assert forwarded is args
+        calls.append(forwarded)
+        return original
+
+    result = wrap(tool_name=tool, args=args, next_call=downstream, **context)
+    assert calls == [args] and args == saved
+    return result
+
+
+def _passive_member(original, annotated):
+    start = len(original) - len(original.lstrip())
+    before, end = json.JSONDecoder().raw_decode(original, start)
+    after, _ = json.JSONDecoder().raw_decode(annotated, start)
+    assert set(after) - set(before) == {HINT_FIELD}
+    hint = after.pop(HINT_FIELD)
+    member = (", " if before else "") + json.dumps(HINT_FIELD) + ": " + json.dumps(hint)
+    assert before == after
+    assert annotated[:end - 1] + annotated[end - 1 + len(member):] == original
+    assert 0 < len(hint) < 400
+    return hint
+
+
+@pytest.mark.parametrize("footer", ["", _FOOTER_HEADER + " /repo/AGENTS.md\nnotes }\n"])
+def test_native_read_file_is_passive_once_outside_indexed_root(
+    load_plugin, tmp_path, monkeypatch, footer,
+):
+    module = load_plugin("nudge")
+    repo = tmp_path / "a"
+    source = _source_file(repo)
+    other = _source_file(tmp_path / "b")
+    unindexed = _source_file(tmp_path / "unindexed", indexed=False)
+    scratch = _source_file(tmp_path / "scratch", indexed=False, git=False)
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo, target_is_directory=True)
+    escaped = source.parent / "escaped.py"
+    escaped.symlink_to(other)
+    escaped_dir = repo / "linked-src"
+    escaped_dir.symlink_to(other.parent, target_is_directory=True)
+    docs = repo / "docs" / "main.py"
+    docs.parent.mkdir()
+    docs.touch()
+    config = repo / "settings.py"
+    config.symlink_to(source)
+    doc_alias = repo / "doc_alias.py"
+    doc_alias.symlink_to(docs)
+    original = ' \t{ "content" : "a\\tb\\u00e9 }", "ok": true  }\r\n' + footer
+    classifier_calls = []
+    policy = _policy(load_plugin, classifier=lambda *a, **kw: classifier_calls.append(a))
+    wrap = module.make_tool_execution_middleware(policy)
+
+    def read(path, result=original, sid="s", cwd=tmp_path, **kw):
+        return _dispatch(wrap, "read_file", {"path": str(path)}, result, session_id=sid,
+                         session_info={"cwd": str(cwd)}, environ={"TERMINAL_CWD": str(repo)}, **kw)
+
+    for path in (unindexed, scratch, docs, config, doc_alias, source.parent, repo / "missing.py",
+                 escaped, escaped_dir / "main.py", str(source) + "/.", "relative.py", ""):
+        assert read(path) is original
+    for result in ('{"content":"x"} prose', '{"content":"a","content":"b"}',
+                   '{"content":"x","ok":false}', '{"content":"x","error":"failed"}',
+                   '{"content":"x","success":false}', '{"content":"x","blocked":true}'):
+        assert read(source, result) is result
+    assert read(source, sid=None) is original
+    with monkeypatch.context() as mp:
+        def fail(*args):
+            raise OSError("probe failed")
+
+        mp.setattr(module, "inspect_repo", fail, raising=False)
+        assert read(source) is original
+    with monkeypatch.context() as mp:
+        mp.setattr(policy, "which", lambda name: None)
+        assert read(source) is original
+    assert read(source, cwd=repo) is original
+    assert read(source, cwd=alias) is original
+    hint = _passive_member(original, read(source))
+    assert "codegraph" in hint.lower()
+    assert read(alias / "src" / "main.py") is original
+    _passive_member(original, read(source, sid="new"))
+    _passive_member(original, read(other))
+
+    render = load_plugin("prompt").render_index_hint
+    state = getattr(policy, "advisory_state", None)
+    assert render({"cwd": str(source.parent), "session_id": "nested"}, advisory_state=state) == ""
+    _passive_member(original, read(source, sid="nested", cwd=source.parent))
+    assert render({"cwd": str(repo), "session_id": "startup"}, advisory_state=state)
+    assert read(source, sid="startup", cwd=source.parent) is original
+    _passive_member(original, read(other, sid="startup", cwd=repo))
+    assert classifier_calls == []
+
+
+def test_relative_native_read_never_guesses_which_checkout_served_the_result(
+    load_plugin, tmp_path, monkeypatch,
+):
+    module = load_plugin("nudge")
+    a, b = (_source_file(tmp_path / name) for name in ("a", "b"))
+    root_a, root_b = a.parents[1], b.parents[1]
+    base = {"environ": {"TERMINAL_CWD": str(root_a)}, "getcwd": lambda: str(root_a)}
+    logical = {"session_info": {"cwd": str(tmp_path)}}
+    result_a, result_b = (json.dumps({"content": p.read_text()}) for p in (a, b))
+    assert result_a != result_b
+    probes, classified = [], []
+    probe = load_plugin("paths").inspect_repo
+
+    def spy(anchor):
+        probes.append(anchor)
+        return probe(anchor)
+
+    monkeypatch.setattr(module, "inspect_repo", spy, raising=False)
+
+    def wrap(**kw):
+        policy = _policy(load_plugin, classifier=lambda *a, **k: classified.append(a), **kw)
+        return module.make_tool_execution_middleware(policy)
+
+    def read(callback, operand, original, **context):
+        return _dispatch(callback, "read_file", {"path": str(operand)}, original, **base, **context)
+
+    default = wrap()
+    validation_calls = []
+
+    def unexpected_validation(*args):
+        validation_calls.append(args)
+        raise AssertionError("unverified relative read must skip result validation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(module.NudgePolicy, "_validate_result", unexpected_validation)
+        assert read(default, "src/main.py", result_b, session_id="default", **logical) is result_b
+    assert validation_calls == []
+    for context in (logical, {"tool_call_id": "c"},
+                    {**logical, "cwd": str(root_b), "workdir": str(root_b), "native_base": str(root_b)}):
+        assert read(default, "src/main.py", result_b, session_id="default", **context) is result_b
+    assert probes == []
+    _passive_member(result_a, read(default, a, result_a, session_id="default", **logical))
+    _passive_member(result_b, read(default, b, result_b, session_id="default", **logical))
+
+    trusted = object()
+    adapted = wrap(native_read_base=lambda ctx: ctx.get(trusted_key) if ctx.get("verified") is trusted else None)
+    trusted_key = "test_host_base"
+    probes.clear()
+    for extra in ({}, {trusted_key: str(root_b)}, {"verified": trusted, trusted_key: "relative"},
+                  {"verified": trusted, trusted_key: str(b)},
+                  {"verified": trusted, trusted_key: str(tmp_path / "missing")},
+                  {"verified": trusted, trusted_key: str(root_b) + "\0"}):
+        assert read(adapted, "src/main.py", result_b, session_id="trusted", **logical, **extra) is result_b
+    assert probes == []
+    _passive_member(result_b, read(adapted, "src/main.py", result_b, session_id="trusted",
+                                   **logical, verified=trusted, **{trusted_key: str(root_b)}))
+    # With no logical cwd, the verified base is also the suppression cwd.
+    assert read(adapted, "src/main.py", result_b, session_id="no-logical", verified=trusted,
+                **{trusted_key: str(root_b)}) is result_b
+    assert read(adapted, b, result_b, session_id="trusted", **logical) is result_b
+    _passive_member(result_a, read(adapted, a, result_a, session_id="trusted", **logical))
+    assert classified == []
+
+
+def test_read_file_never_spends_or_depends_on_search_tier_budget(load_plugin, tmp_path, caplog):
+    module = load_plugin("nudge")
+    repo = tmp_path / "repo"
+    source = _source_file(repo)
+    policy = module.NudgePolicy(which=lambda _: "/bin/codegraph")
+    wrap = module.make_tool_execution_middleware(policy)
+    result = '{"content":"class Widget: pass"}'
+
+    def read(sid, original=result):
+        return _dispatch(wrap, "read_file", {"path": str(source)}, original,
+                         session_id=sid, cwd=str(tmp_path))
+
+    def search(sid):
+        return _dispatch(wrap, "search_files", {"path": str(source), "pattern": "Widget"},
+                         _search_result(), session_id=sid, cwd=str(repo))
+
+    with caplog.at_level(logging.INFO):
+        for field in (HINT_FIELD, FIELD):
+            already_annotated = json.dumps({"content": "x", field: "existing"})
+            assert read("s", already_annotated) is already_annotated
+        _passive_member(result, read("s"))
+        policy.reset_session("s")
+        assert read("s") is result
+        assert not [r for r in caplog.records if getattr(r, "event", None) == "nudge_fired"]
+        assert [_tier_of(search("s")) for _ in range(3)] == TIERS
+        assert [_tier_of(search("spent")) for _ in range(3)] == TIERS
+        _passive_member(result, read("spent"))
+        policy.reset_session("spent")
+        assert FIELD not in search("spent") and read("spent") is result
+        assert _tier_of(search("reset")) == T1
+        _dispatch(wrap, "codegraph", {}, "{}", session_id="reset")
+        assert _tier_of(search("reset")) == T1
+        assert [r.tier for r in caplog.records if getattr(r, "event", None) == "nudge_fired"] == [
+            1, 2, 3, 1, 2, 3, 1, 1,
+        ]
+
+
+@pytest.mark.parametrize("first", ["search_files", "terminal", "read_file"])
+def test_first_touch_search_and_terminal_use_one_passive_slot_across_tools(load_plugin, tmp_path, first,
+                                                                         monkeypatch):
+    module = load_plugin("nudge")
+    repo = tmp_path / "repo"
+    source = _source_file(repo)
+    other = _source_file(tmp_path / "other")
+    inside_alias = repo / "escape.py"
+    inside_alias.symlink_to(other)
+    docs = repo / "docs"
+    docs.mkdir()
+    read = {"path": str(source)}
+    search = {"pattern": "Widget", "path": str(source.parent)}
+    terminal = {"command": f"cd {repo} && rg Widget src | head -5"}
+    result = '{"content":"Widget", "exit_code":0}'
+    policy = module.NudgePolicy(which=lambda _: "/bin/codegraph")
+    wrap = module.make_tool_execution_middleware(policy)
+    inspector = load_plugin("search_intent").inspect_terminal_call
+    analyses = []
+
+    def inspect(*args, **kw):
+        analyses.append(args[0])
+        return inspector(*args, **kw)
+
+    monkeypatch.setattr(module, "inspect_terminal_call", inspect, raising=False)
+
+    def fire(tool, args, sid="s", cwd=tmp_path, **context):
+        return _dispatch(wrap, tool, args, result, session_id=sid, cwd=str(cwd),
+                         environ={"CDPATH": ""}, getcwd=lambda: str(cwd), **context)
+
+    args = {"search_files": search, "terminal": terminal, "read_file": read}
+    _passive_member(result, fire(first, args[first]))
+    assert fire("read_file", read) is result
+    assert _tier_of(fire("terminal", terminal)) == T1
+    assert _tier_of(fire("search_files", search)) == T2
+    assert analyses == [terminal] * (2 if first == "terminal" else 1)
+
+    sid = "startup"
+    render = load_plugin("prompt").render_index_hint
+    assert render({"cwd": str(repo), "session_id": sid}, advisory_state=policy.advisory_state)
+    assert fire("read_file", read, sid, repo) is result
+    shell_read = {"command": "sed -n '1,50p' src/main.py"}
+    assert "read_file" in _passive_member(result, fire("terminal", shell_read, sid, repo))
+    assert fire("terminal", shell_read, sid, repo) is result
+    assert fire("read_file", read, sid, repo) is result
+    assert _tier_of(fire("search_files", search, sid, repo)) == T1
+
+    for rejected in ({**search, "file_glob": "*.yaml"}, {**search, "path": str(docs)},
+                     {**search, "path": str(inside_alias)}, {**search, "path": str(repo / "missing")},
+                     {**search, "file_glob": "settings.py"}, {**search, "pattern": "config"},
+                     {**search, "target": "unknown"}, {**search, "output_mode": "unknown"}):
+        assert fire("search_files", rejected, "quiet") is result
+    for cmd in (f"rg Widget {source} {other}", f"cat {inside_alias}",
+                f"rg Widget {inside_alias}", f"rg Widget {source}; touch marker"):
+        assert fire("terminal", {"command": cmd}, "quiet") is result
+    for fields in ({"pattern": "W.*get"}, {"pattern": "*.py", "target": "files"},
+                   {"pattern": "Widget", "output_mode": "count"}):
+        # Safe non-symbol searches may advise, but do not use a symbol tier.
+        safe = {"path": str(other.parent), **fields}
+        _passive_member(result, fire("search_files", safe, str(fields), repo))
+        assert fire("search_files", safe, str(fields), repo) is result
 
 
 # ---------------------------------------------------------------------------

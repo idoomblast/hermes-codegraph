@@ -1,11 +1,12 @@
 """Hermes entrypoint for the local CodeGraph tool, prompt hint, and search nudge."""
 
 import logging
+from functools import partial
 
 logger = logging.getLogger(__name__)
 
 
-def _register_prompt_section(ctx):
+def _register_prompt_section(ctx, advisory_state):
     try:
         registrar = getattr(ctx, "register_system_prompt_section", None)
         if not callable(registrar):
@@ -17,7 +18,7 @@ def _register_prompt_section(ctx):
 
         registrar(
             "codegraph.index-hint",
-            render_index_hint,
+            partial(render_index_hint, advisory_state=advisory_state),
             position="after_memory",
             max_chars=400,
         )
@@ -28,12 +29,16 @@ def _register_prompt_section(ctx):
 def register(ctx):
     from .cg_plugin.cli import SCHEMA, make_handler
     from .cg_plugin.eager import force_eager
-    from .cg_plugin.nudge import NudgePolicy, make_tool_execution_middleware
-    from .cg_plugin.search_intent import classify_search
+    from .cg_plugin.nudge import (
+        AdvisoryState,
+        NudgePolicy,
+        make_tool_execution_middleware,
+    )
 
     handle = ctx.register_tool(
         name="codegraph", toolset="codegraph", schema=SCHEMA, handler=make_handler(),
     )
+    advisory_state = AdvisoryState() if handle is not None else None
 
     # C: register one tool_execution middleware. Do not early-return when the
     # tool handle is None: record middleware even in the validation stub, but
@@ -44,7 +49,7 @@ def register(ctx):
         registrar = getattr(ctx, "register_middleware", None)
         if callable(registrar):
             if handle is not None:
-                policy = NudgePolicy(classifier=classify_search)
+                policy = NudgePolicy(advisory_state=advisory_state)
                 callback = make_tool_execution_middleware(policy)
             else:
                 # Validation stub: pure passthrough, no nudges.
@@ -58,6 +63,6 @@ def register(ctx):
     # accepted tool handle.
     if handle is not None:
         force_eager("codegraph")
-        _register_prompt_section(ctx)
+        _register_prompt_section(ctx, advisory_state)
 
     return middleware_callback

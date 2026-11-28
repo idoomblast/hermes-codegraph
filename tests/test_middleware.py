@@ -424,6 +424,120 @@ def test_c_registers_one_tool_execution_middleware_and_keeps_a_and_b(
     assert "codegraph" in host.names("hermes-cli")
 
 
+@pytest.mark.parametrize("git_file", [False, True])
+@pytest.mark.parametrize("tool", ["search_files", "terminal"])
+@pytest.mark.parametrize("prompt_first", [False, True])
+def test_registered_prompt_and_result_share_unindexed_advisory_dedupe(
+    load_plugin, ctx, monkeypatch, tmp_path, git_file, tool, prompt_first,
+):
+    import subprocess
+    from pathlib import Path
+
+    from tests.test_eager import FakeHost
+
+    parent = tmp_path / "indexed"
+    repo = parent / "unindexed"
+    leaf = repo / "src"
+    leaf.mkdir(parents=True)
+    source = leaf / "main.py"
+    source.touch()
+    (parent / ".codegraph").mkdir()
+    (parent / ".codegraph" / "codegraph.db").touch()
+    git = repo / ".git"
+    if git_file:
+        git.write_text("gitdir: /example/worktree\n")
+    else:
+        git.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo, target_is_directory=True)
+    scratch = tmp_path / "scratch.py"
+    scratch.touch()
+    before = set(tmp_path.rglob("*"))
+    FakeHost(ctx).install(monkeypatch)
+    sections = []
+    ctx.register_system_prompt_section = lambda *a, **kw: sections.append((a, kw))
+    attempts = []
+
+    def forbidden(*a, **kw):
+        attempts.append(a)
+        raise AssertionError("advisory must not execute or write")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", forbidden)
+        for command in ("mkdir", "touch", "write_text", "write_bytes"):
+            mp.setattr(Path, command, forbidden)
+        load_plugin().register(ctx)
+        assert ctx.calls == ["codegraph"]
+        [(event, wrap)] = ctx.middleware
+        assert event == "tool_execution"
+        [((section, prompt), options)] = sections
+        assert section == "codegraph.index-hint"
+        assert options == {"position": "after_memory", "max_chars": 400}
+
+        def render(sid, cwd=leaf):
+            return prompt({"cwd": str(cwd), "session_id": sid, "profile_name": "oracle"})
+
+        result = '{"content":"Widget","exit_code":0}'
+
+        def call(sid, *, target=source, original=result, name=tool):
+            args = {
+                "search_files": {"path": str(target), "pattern": "Widget"},
+                "terminal": {"command": f"rg Widget {target}", "workdir": str(tmp_path)},
+                "read_file": {"path": str(target)},
+            }[name]
+            calls = []
+
+            def downstream(forwarded):
+                assert forwarded is args
+                calls.append(forwarded)
+                return original
+
+            out = wrap(tool_name=name, args=args, next_call=downstream, session_id=sid,
+                       session_info={"profile_name": " ORACLE ", "cwd": str(tmp_path)})
+            assert calls == [args]
+            return out
+
+        assert call("s", name="read_file") is result
+        assert call("s", target=scratch) is result
+        malformed = '{"content":'
+        assert call("s", original=malformed) is malformed
+        if prompt_first:
+            notice = render("s")
+            assert call("s", target=alias / "src" / "main.py") is result
+        else:
+            annotated = json.loads(call("s", target=alias / "src" / "main.py"))
+            assert set(annotated) - set(json.loads(result)) == {"_codegraph_hint"}
+            notice = annotated["_codegraph_hint"]
+            assert render("s") == ""
+        assert "no CodeGraph index" in notice and "native search and read" in notice
+        assert "codegraph init" not in notice.lower() and "oracle" not in notice.lower()
+        assert render("s", alias) == ""
+        assert call("s") is result
+        assert render("new", alias) == notice
+        assert call("new") is result
+        assert json.loads(call("result-first"))["_codegraph_hint"] == notice
+        assert render("result-first", alias) == ""
+        assert render("s", parent).startswith("This repository has a CodeGraph index.")
+        assert call("s") is result
+
+        def broken_probe(*a):
+            raise OSError("broken repo probe")
+
+        mp.setattr(load_plugin("nudge"), "inspect_repo", broken_probe, raising=False)
+        assert call("probe-fails") is result
+
+        downstream_calls = []
+
+        def downstream_error(args):
+            downstream_calls.append(args)
+            raise RuntimeError("downstream error")
+
+        with pytest.raises(RuntimeError, match="downstream error"):
+            wrap(tool_name=tool, args={}, next_call=downstream_error, session_id="s")
+        assert downstream_calls == [{}]
+        assert attempts == []
+    assert set(tmp_path.rglob("*")) == before
+
 def test_missing_middleware_registrar_keeps_tool_and_prompt(
     load_plugin, ctx, monkeypatch,
 ):

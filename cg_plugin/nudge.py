@@ -1,22 +1,28 @@
-"""Selective symbol-search nudge policy and tool_execution middleware.
-
-A ``NudgePolicy`` decides whether to append a single additive
-``_codegraph_nudge`` string member to a qualifying ``search_files`` / terminal
-grep/rg JSON result. State is per ``(session_id, canonical_repo)`` under a
-lock, with a bounded LRU and a fixed-bit tombstone so capped keys never
-over-nudge within a process lifetime. Fail open: any error returns the
-original result unchanged, with no annotation, log, or budget use.
-"""
+"""Fail-open result advisories and bounded, session/repository-scoped state."""
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Callable, Optional
 
+from .paths import inspect_repo
+from .search_intent import (
+    inspect_search_files_call,
+    inspect_terminal_call,
+    resolve_source_target,
+)
+
 FIELD = "_codegraph_nudge"
+HINT_FIELD = "_codegraph_hint"
+
+_INDEXED_HINT = "This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup."
+_READ_HINT = _INDEXED_HINT + " Use read_file for full-file context."
 
 T1 = ("This repo is indexed; try codegraph in query mode for symbol definitions.")
 T2 = "Prefer codegraph in query mode for the next symbol lookup in this repo."
@@ -29,9 +35,133 @@ _TOMBSTONE_BITS = 65536
 _JSON_WHITESPACE = " \t\r\n"
 
 
+OBSERVED_STARTUP = "observed_startup"
+INDEXED_PASSIVE = "indexed_passive"
+UNINDEXED_NOTICE = "unindexed_notice"
+_READ_ONLY_PROFILES = {"explorer", "reviewer", "plan-reviewer", "librarian", "oracle"}
+
+
+class AdvisoryState:
+    """Bounded once-only memory, shared by prompt and result advisories."""
+
+    def __init__(self, *, capacity=_DEFAULT_CAPACITY, key_hash=hash):
+        self._lock = threading.Lock()
+        self._capacity = capacity
+        self._key_hash = key_hash
+        self._buckets = {
+            kind: (OrderedDict(), bytearray(_TOMBSTONE_BITS // 8))
+            for kind in (OBSERVED_STARTUP, INDEXED_PASSIVE, UNINDEXED_NOTICE)
+        }
+
+    def _bit(self, key):
+        byte, bit = divmod(self._key_hash(key) % _TOMBSTONE_BITS, 8)
+        return byte, 1 << bit
+
+    def _seen(self, kind, key):
+        recent, tombstones = self._buckets[kind]
+        if key in recent:
+            recent.move_to_end(key)
+            return True
+        byte, mask = self._bit(key)
+        return bool(tombstones[byte] & mask)
+
+    def seen(self, kind, key):
+        with self._lock:
+            return self._seen(kind, key)
+
+    def emit_once(self, kind, key, build, *, unless_seen=None):
+        """Atomically build and remember nonempty output. Build must be pure."""
+        with self._lock:
+            if unless_seen is not None and self._seen(unless_seen, key):
+                return None
+            if self._seen(kind, key):
+                return None
+            output = build()
+            if not output:
+                return None
+            recent, tombstones = self._buckets[kind]
+            recent[key] = None
+            if len(recent) > self._capacity:
+                evicted, _ = recent.popitem(last=False)
+                byte, mask = self._bit(evicted)
+                tombstones[byte] |= mask
+            return output
+
+
+def _metadata(mapping, name):
+    return mapping.get(name) if isinstance(mapping, Mapping) else None
+
+
+def resolve_profile_name(session_info=None, context=None, *, environ=None):
+    if environ is None:
+        environ = os.environ
+    for source, key in ((session_info, "profile_name"), (context, "profile_name"),
+                        (context, "profile"), (environ, "HERMES_PROFILE")):
+        value = _metadata(source, key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return None
+
+
+def format_unindexed_notice(profile_name):
+    status = "This Git repository has no CodeGraph index yet. "
+    if profile_name in _READ_ONLY_PROFILES:
+        return status + "Read-only profile: continue with native search and read tools."
+    return status + "Continue with native search and read tools."
+
+
 def _reject_constants(value):
     """``parse_constant`` callback: reject NaN/Infinity/-Infinity literals."""
     raise ValueError(f"nonstandard JSON constant: {value}")
+
+
+def _unique_object(pairs):
+    obj = {}
+    for name, value in pairs:
+        if name in obj:
+            raise ValueError("duplicate JSON member")
+        obj[name] = value
+    return obj
+
+
+def _absolute_directory(value):
+    if isinstance(value, (str, Path)) and os.path.isabs(value) and "\0" not in os.fspath(value):
+        if os.path.isdir(value):
+            return Path(value)
+    return None
+
+
+def _session_directory(context, fallback):
+    for value in (_metadata(context.get("session_info"), "cwd"), context.get("cwd")):
+        directory = _absolute_directory(value)
+        if directory is not None:
+            return directory.resolve(strict=True)
+    directory = _absolute_directory(fallback())
+    return directory.resolve(strict=True) if directory is not None else None
+
+
+class _RepoProbe:
+    """Cache status within this call and reject symlinks that escape a repo."""
+
+    def __init__(self):
+        self._statuses = {}
+
+    def status(self, anchor):
+        if anchor not in self._statuses:
+            self._statuses[anchor] = inspect_repo(anchor)
+        return self._statuses[anchor]
+
+    def check_target(self, spelling, resolved):
+        path = Path(spelling)
+        if path == resolved:
+            return
+        for prefix in (path, *path.parents):
+            if prefix.is_symlink():
+                origin = self.status(prefix.parent.resolve(strict=True))
+                if origin is not None:
+                    target = self.status(resolved)
+                    if target is None or origin.root != target.root:
+                        raise ValueError("source symlink crosses a repository boundary")
 
 
 class _Entry:
@@ -52,11 +182,15 @@ class NudgePolicy:
     reset. ``maybe_annotate`` returns the annotated string or ``None``.
     """
 
-    def __init__(self, *, classifier: Callable, which: Callable = shutil.which,
+    def __init__(self, *, classifier: Optional[Callable] = None, which: Callable = shutil.which,
                  logger: Optional[logging.Logger] = None,
                  capacity: int = _DEFAULT_CAPACITY,
-                 key_hash: Callable = hash):
+                 key_hash: Callable = hash,
+                 advisory_state: Optional[AdvisoryState] = None,
+                 native_read_base: Optional[Callable] = None):
         self.classifier = classifier
+        self._native_read_base = native_read_base
+        self.advisory_state = advisory_state if advisory_state is not None else AdvisoryState()
         self.which = which
         self._logger = logger or logging.getLogger(__name__)
         self._capacity = capacity
@@ -77,7 +211,7 @@ class NudgePolicy:
                 self.reset_session(session_id)
             return None
 
-        if tool_name not in ("search_files", "terminal"):
+        if tool_name not in ("read_file", "search_files", "terminal"):
             return None
         if not isinstance(result, str) or not result:
             return None
@@ -86,38 +220,126 @@ class NudgePolicy:
         if not isinstance(session_id, str) or not session_id:
             return None
 
-        # CLI must resolve (no subprocess).
-        try:
-            if not self.which("codegraph"):
-                return None
-        except Exception:
-            return None
-
-        # Classify intent.
         environ = context.get("environ")
         if environ is None:
-            import os
             environ = os.environ
         getcwd = context.get("getcwd")
         if getcwd is None:
-            import os
             getcwd = os.getcwd
         try:
-            intent = self.classifier(tool_name, args, environ=environ,
-                                     getcwd=getcwd)
+            if tool_name == "read_file":
+                return self._native_read(args, result, session_id, context, getcwd)
+
+            validated = self._validate_result(result)
+            if validated is None:
+                return None
+
+            # Explicitly injected classifiers retain the standalone tier test seam.
+            if self.classifier is not None:
+                if not self.which("codegraph"):
+                    return None
+                intent = self.classifier(tool_name, args, environ=environ, getcwd=getcwd)
+                if intent is None:
+                    return None
+                return self._apply_tier(result, validated, session_id, str(intent.repo), context)
+
+            return self._search_or_terminal(tool_name, args, result, validated, session_id,
+                                            context, environ, getcwd)
         except Exception:
             return None
-        if intent is None:
-            return None
-        repo = intent.repo
-        repo_key = str(repo)
-        cache_key = (session_id, repo_key)
 
-        # Validate the object and optional injector footer before using budget.
+    def _native_read(self, args, result, session_id, context, getcwd):
+        operand = _metadata(args, "path")
+        if (not isinstance(operand, str) or not operand.strip() or "\0" in operand
+                or operand.startswith("~")):
+            return None
+        base = None
+        if not os.path.isabs(operand):
+            # Only the host adapter may vouch for a relative operand's base.
+            if self._native_read_base is None:
+                return None
+            base = _absolute_directory(self._native_read_base(context))
+            if base is None:
+                return None
+            operand = os.path.join(base, operand)
         validated = self._validate_result(result)
         if validated is None:
             return None
+        parsed, _ = validated
+        if (not isinstance(parsed.get("content"), str) or parsed.get("exit_code", 0) != 0
+                or not self.which("codegraph")):
+            return None
+        probe = _RepoProbe()
+        anchor = resolve_source_target(operand, file_only=True, check_target=probe.check_target)
+        status = probe.status(anchor)
+        if status is None or not status.indexed:
+            return None
+        cwd = _session_directory(context, getcwd if base is None else lambda: base)
+        if status.root == cwd:
+            return None
+        key = (session_id, str(status.root))
+        return self._emit_hint(INDEXED_PASSIVE, key, result, validated, _INDEXED_HINT,
+                               unless_seen=OBSERVED_STARTUP)
 
+    def _search_or_terminal(self, tool_name, args, result, validated, session_id,
+                            context, environ, getcwd):
+        probe = _RepoProbe()
+        shell_read = False
+        if tool_name == "terminal":
+            candidate = inspect_terminal_call(args, environ=environ, getcwd=getcwd,
+                                              check_target=probe.check_target)
+            if candidate is None:
+                return None
+            anchors, symbol = candidate.anchors, candidate.symbol
+            shell_read = candidate.kind == "read"
+            if shell_read and validated[0].get("exit_code", 0) != 0:
+                return None
+        else:
+            candidate = inspect_search_files_call(args, environ=environ, getcwd=getcwd,
+                                                  check_target=probe.check_target)
+            if candidate is None:
+                return None
+            anchor, symbol = candidate
+            anchors = (anchor,)
+
+        status = probe.status(anchors[0])
+        if status is None or any(probe.status(anchor) != status for anchor in anchors[1:]):
+            return None
+        repo_key = str(status.root)
+        key = (session_id, repo_key)
+        if not status.indexed:
+            profile = resolve_profile_name(context.get("session_info"), context, environ=environ)
+            return self._emit_hint(UNINDEXED_NOTICE, key, result, validated,
+                                   format_unindexed_notice(profile))
+        if not self.which("codegraph"):
+            return None
+
+        def ambient_directory():
+            terminal_cwd = environ.get("TERMINAL_CWD")
+            if not terminal_cwd:
+                return getcwd()
+            path = os.path.expanduser(terminal_cwd)
+            return path if os.path.isabs(path) else os.path.join(getcwd(), path)
+
+        if shell_read or status.root != _session_directory(context, ambient_directory):
+            replacement = self._emit_hint(
+                INDEXED_PASSIVE, key, result, validated, _READ_HINT if shell_read else _INDEXED_HINT,
+                unless_seen=None if shell_read else OBSERVED_STARTUP,
+            )
+            if replacement is not None:
+                return replacement
+        if symbol is not None:
+            return self._apply_tier(result, validated, session_id, repo_key, context)
+        return None
+
+    def _emit_hint(self, kind, key, result, validated, note, *, unless_seen=None):
+        return self.advisory_state.emit_once(
+            kind, key, lambda: self._insert_member(result, validated, note, HINT_FIELD),
+            unless_seen=unless_seen,
+        )
+
+    def _apply_tier(self, result, validated, session_id, repo_key, context):
+        cache_key = (session_id, repo_key)
         # Tier selection + cap under the lock.
         with self._lock:
             entry = self._cache.get(cache_key)
@@ -193,10 +415,10 @@ class NudgePolicy:
     def _validate_result(self, result: str) -> Optional[tuple[dict, int]]:
         """Return an eligible JSON object and its absolute closing-brace index."""
         start = len(result) - len(result.lstrip(_JSON_WHITESPACE))
-        decoder = json.JSONDecoder(parse_constant=_reject_constants)
+        decoder = json.JSONDecoder(parse_constant=_reject_constants, object_pairs_hook=_unique_object)
         try:
             parsed, end = decoder.raw_decode(result, start)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None
         close = end - 1
         if not isinstance(parsed, dict) or result[close] != "}":
@@ -207,15 +429,15 @@ class NudgePolicy:
             r"\A[ \t\r\n]*\n\n---\n\nInstructions from:", suffix
         ):
             return None
-        if FIELD in parsed:
+        if FIELD in parsed or HINT_FIELD in parsed:
             return None
         # Reject recognizable unsuccessful / approval / background responses.
         if parsed.get("error"):
             return None
-        if parsed.get("success") is False:
+        if parsed.get("success") is False or parsed.get("ok") is False:
             return None
         for flag in ("approval_required", "blocked", "running"):
-            if parsed.get(flag):
+            if parsed.get(flag) or parsed.get("status") == flag:
                 return None
         exit_code = parsed.get("exit_code")
         if isinstance(exit_code, int) and exit_code not in (0, 1):
@@ -225,10 +447,10 @@ class NudgePolicy:
     @staticmethod
     def _insert_member(result: str, validated: tuple[dict, int], note: str,
                        field: str = FIELD) -> Optional[str]:
-        """Splice an internal field before the brace, serializing only its value."""
+        """Splice an internal field before the brace without reencoding the result."""
         try:
             parsed, close = validated
-            member = f'"{field}": ' + json.dumps(note)
+            member = f"{json.dumps(field)}: {json.dumps(note)}"
             return result[:close] + (", " if parsed else "") + member + result[close:]
         except Exception:
             return None
