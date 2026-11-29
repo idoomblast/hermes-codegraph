@@ -30,7 +30,7 @@ Success criteria:
 
 - Registered with `ctx.register_tool(...)`, toolset `codegraph`.
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
-- Working directory: an explicit `repo` first, then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd.
+- Working directory: an explicit `repo` first, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd. `TERMINAL_CWD` is process-global and a gateway keeps it at its launch directory, so the session-scoped value must outrank it or a session working elsewhere inspects the wrong tree.
 - Per-call timeout: 30 seconds for `explore`, 10 seconds otherwise. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 
@@ -60,7 +60,7 @@ The webhook selection retains exactly `web_search`, `web_extract`, `vision_analy
 ### C. System prompt section and shared advisory state
 
 - `ctx.register_system_prompt_section("codegraph.index-hint", content, ...)` with `content` as a callable receiving session info (`cwd`, `profile_name`, `session_id`, and similar), sharing one `AdvisoryState` instance with the middleware policy.
-- Exact-cwd indexed startup: emit the three-line `INDEX_HINT` when `<session cwd>/.codegraph/codegraph.db` exists as a file, and record `(session_id, canonical_cwd)` in `AdvisoryState` (`observed_startup`) so passive first-touch hints do not duplicate the startup notice for that same repo.
+- Exact-cwd indexed startup: emit the four-line imperative `INDEX_HINT` when `<session cwd>/.codegraph/codegraph.db` exists as a file, and record `(session_id, canonical_cwd)` in `AdvisoryState` (`observed_startup`) so passive first-touch hints do not duplicate the startup notice for that same repo. The wording is deliberately imperative ("call codegraph ... BEFORE search_files, grep, or rg") because weak advisory phrasing loses to core harness directives that tell the model to locate code with `search_files`.
 - Unindexed Git startup: if `cwd` is not directly indexed, walk up via `inspect_repo(cwd)`; if an unindexed `.git` root (directory or worktree file) is found, emit the profile-aware unindexed Git notice once per `(session_id, root)` in `unindexed_notice`. Non-Git directories return empty (`""`).
 - Keep under 400 characters; the host section budget is 4,000 characters each and 8,000 total.
 - Position is `after_memory`, the only supported value today.
@@ -98,7 +98,7 @@ Minimum contracts:
 1. The tool schema contains every mode and one handler dispatch test per mode, using a fake CLI subprocess.
 2. Timeout, non-zero exit, and missing-binary paths return structured errors and never raise.
 3. `force_eager` makes a registered tool non-deferrable and visible under `hermes-cli`, is idempotent, tolerates missing private attributes, and clears both caches.
-4. `render_index_hint` returns `INDEX_HINT` for an indexed startup cwd, emits a deduplicated unindexed Git notice once (without suggesting `codegraph init`), and returns empty for non-Git or invalid cwds.
+4. `render_index_hint` returns `INDEX_HINT` for a cwd anywhere inside an indexed working tree (repo root or a subdirectory, resolved by the same `inspect_repo` walk-up the tool path uses, keyed on the repository root), emits a deduplicated unindexed Git notice once (without suggesting `codegraph init`), and returns empty for non-Git or invalid cwds.
 5. Static shell inspection handles allowlisted wrappers, logical `cd`/`pushd` chains, stdin-only filter pipelines, and read-only viewers while rejecting expansions, unsupported redirections, config/docs targets, symlink repo escapes, and unsafe `exec`/FD/glob constructs.
 6. Middleware adds `_codegraph_hint` at most once per `(session, repo)` on eligible first-touch reads/searches without spending symbol tiers, requires a verified native base for relative `read_file` paths, adds `_codegraph_nudge` up to `_CAP = 3` for qualifying symbol searches, resets streak on `codegraph`, preserves `\n\n---\n\nInstructions from:` footers verbatim via `raw_decode`, and passes through failed or ineligible results unchanged.
 7. Two middlewares both see and modify the result, pinning the compose order the host guarantees.

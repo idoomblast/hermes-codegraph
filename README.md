@@ -84,7 +84,7 @@ Ask Hermes to use `codegraph`, or call the tool directly with JSON arguments:
 
 Only these fields are accepted: `mode`, `query`, `repo`, and `path`. Values must be non-empty strings without NUL bytes; unknown fields are rejected. `sync` and `status` do not accept `query`.
 
-The working directory is selected in this order: `repo`, then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. Relative paths resolve from the selected directory; `~` is expanded. An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
+The working directory is selected in this order: `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. A gateway keeps `TERMINAL_CWD` at its launch directory for the whole process, so the session-scoped cwd outranks it. Relative paths resolve from the selected directory; `~` is expanded. An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
 
 ### Examples
 
@@ -129,9 +129,10 @@ Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `binary_missi
 A new session whose startup working directory contains `.codegraph/codegraph.db` receives a short prompt hint (`codegraph.index-hint`):
 
 ```text
-This repository has a CodeGraph index.
-Prefer codegraph in query mode for definitions and symbol lookup.
+This repo has a CodeGraph index.
+For symbol, definition, caller, callee or impact questions in this repo, call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.
 Use read_file for full-file context.
+Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing.
 ```
 
 If the startup directory is an unindexed Git repository, `codegraph.index-hint` emits a one-time status notice instead (never suggesting `codegraph init`), while non-Git directories stay silent. The hint is registered only when the host exposes a system prompt section API, and does not probe the filesystem again when core reuses the frozen startup prompt.

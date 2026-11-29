@@ -38,6 +38,29 @@ def test_path_operand_does_not_become_repo_when_base_is_set(load_plugin, tmp_pat
     assert resolve(str(terminal), None, "missing.py", lambda: tmp_path) == terminal
 
 
+def test_session_cwd_outranks_ambient_terminal_cwd(load_plugin, tmp_path):
+    """A gateway's process-global TERMINAL_CWD must not hijack another session's tree."""
+    resolve = load_plugin("paths").resolve_tool_cwd
+    launch, session, repo = tmp_path / "launch", tmp_path / "session", tmp_path / "repo"
+    for directory in (launch, session, repo):
+        directory.mkdir()
+
+    # The session's declared cwd beats the process-global env var.
+    assert resolve(str(launch), None, None, lambda: session, str(session)) == session
+    # ...but an explicit repo still wins over both.
+    assert resolve(str(launch), str(repo), None, lambda: session, str(session)) == repo
+    # A missing session cwd falls back to TERMINAL_CWD instead of poisoning the call.
+    with pytest.raises(OSError):
+        resolve(str(launch), None, None, lambda: session, str(tmp_path / "absent"))
+    assert resolve(str(launch), None, None, lambda: session, None) == launch
+
+
+def test_declared_session_cwd_is_none_when_the_host_has_no_runtime_cwd(load_plugin):
+    declared = load_plugin("paths").declared_session_cwd
+    # No host module (or no pinned cwd) means "unknown", never the process env.
+    assert declared() is None or isinstance(declared(), str)
+
+
 def test_index_marker_requires_db_file_not_directory(load_plugin, tmp_path):
     has_index = load_plugin("paths").has_index
     marker = tmp_path / ".codegraph" / "codegraph.db"

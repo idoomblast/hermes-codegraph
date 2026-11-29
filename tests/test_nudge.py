@@ -7,9 +7,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-T1 = "This repo is indexed; try codegraph in query mode for symbol definitions."
-T2 = "Prefer codegraph in query mode for the next symbol lookup in this repo."
-T3 = "Use codegraph in query mode for indexed symbols; use read_file for full-file context."
+T1 = (
+    "This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "for code symbols."
+)
+T2 = (
+    "Still searching by text: call codegraph (query/explore/callers/callees/impact) BEFORE "
+    "search_files or grep for code symbols."
+)
+T3 = (
+    "Stop using search_files or rg for code symbols here: call codegraph "
+    "(query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after "
+    "codegraph returns nothing."
+)
 TIERS = [T1, T2, T3]
 FIELD = "_codegraph_nudge"
 _FOOTER_HEADER = "\n\n---\n\nInstructions from:"
@@ -85,7 +95,7 @@ def test_passive_seen_state_is_bounded_atomic_and_not_reset(load_plugin, tmp_pat
     db = repo / ".codegraph" / "codegraph.db"
     db.parent.mkdir()
     db.touch()
-    assert render(info, advisory_state=state).startswith("This repository has a CodeGraph index.")
+    assert render(info, advisory_state=state).startswith("This repo has a CodeGraph index.")
     assert state.seen("observed_startup", a)
 
     kind = "indexed_passive"
@@ -230,8 +240,12 @@ def test_native_read_file_is_passive_once_outside_indexed_root(
 
     render = load_plugin("prompt").render_index_hint
     state = getattr(policy, "advisory_state", None)
-    assert render({"cwd": str(source.parent), "session_id": "nested"}, advisory_state=state) == ""
-    _passive_member(original, read(source, sid="nested", cwd=source.parent))
+    # A cwd inside the repo is that repo: the startup prompt announces the
+    # index, so the passive first-touch hint for the same repo stays quiet.
+    assert render({"cwd": str(source.parent), "session_id": "nested"},
+                  advisory_state=state) == "\n".join(
+        load_plugin("prompt").INDEX_HINT.splitlines())
+    assert read(source, sid="nested", cwd=source.parent) is original
     assert render({"cwd": str(repo), "session_id": "startup"}, advisory_state=state)
     assert read(source, sid="startup", cwd=source.parent) is original
     _passive_member(original, read(other, sid="startup", cwd=repo))

@@ -6,9 +6,12 @@ from types import MappingProxyType, ModuleType, SimpleNamespace
 import pytest
 
 HINT_LINES = [
-    "This repository has a CodeGraph index.",
-    "Prefer codegraph in query mode for definitions and symbol lookup.",
+    "This repo has a CodeGraph index.",
+    "For symbol, definition, caller, callee or impact questions in this repo, call codegraph "
+    "(query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.",
     "Use read_file for full-file context.",
+    "Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph "
+    "returns nothing.",
 ]
 CORE = ("read_file", "terminal", "web_search", "web_extract", "vision_analyze", "clarify")
 
@@ -28,7 +31,7 @@ def session_info(cwd):
     })
 
 
-def test_indexed_session_cwd_renders_three_lines_under_400_chars(load_plugin, tmp_path):
+def test_indexed_session_cwd_renders_four_lines_under_400_chars(load_plugin, tmp_path):
     repo = mark_indexed(tmp_path / "repo")
     render = load_plugin("prompt").render_index_hint
     info = session_info(str(repo))
@@ -37,7 +40,7 @@ def test_indexed_session_cwd_renders_three_lines_under_400_chars(load_plugin, tm
     hint = render(info)
 
     assert hint.splitlines() == HINT_LINES
-    assert hint.count("\n") == 2
+    assert hint.count("\n") == 3
     assert len(hint) < 400
     assert str(repo) not in hint
     assert "prompt-profile" not in hint
@@ -45,31 +48,85 @@ def test_indexed_session_cwd_renders_three_lines_under_400_chars(load_plugin, tm
     assert dict(info) == before
 
 
+def test_nested_session_cwd_inherits_its_own_indexed_root(load_plugin, tmp_path):
+    """A session opened inside an indexed repo must still learn it is indexed.
+
+    The cwd need not be the repository root: ``apps/web`` in a monorepo is the
+    same repository as the root, and the tool path already resolves it that way.
+    """
+    render = load_plugin("prompt").render_index_hint
+    indexed = mark_indexed(tmp_path / "indexed")
+    (indexed / ".git").mkdir()
+    nested = indexed / "src" / "pkg"
+    nested.mkdir(parents=True)
+    deep = indexed / "apps" / "web"
+    deep.mkdir(parents=True)
+
+    for cwd in (indexed, indexed / "src", nested, deep):
+        hint = render(session_info(str(cwd)))
+        assert hint.splitlines() == HINT_LINES
+
+
 def test_unindexed_session_cwd_returns_empty_even_with_an_indexed_parent(
     load_plugin, tmp_path,
 ):
     render = load_plugin("prompt").render_index_hint
     indexed = mark_indexed(tmp_path / "indexed")
+    (indexed / ".git").mkdir()
 
-    bare_marker = indexed / "bare-marker"
+    # Decoys outside any indexed repository stay silent: a bare ``.codegraph``
+    # directory and a directory merely *named* ``codegraph.db`` are not indexes.
+    bare_marker = tmp_path / "bare-marker"
     (bare_marker / ".codegraph").mkdir(parents=True)
-    db_shaped = indexed / "db-shaped"
+    db_shaped = tmp_path / "db-shaped"
     (db_shaped / ".codegraph" / "codegraph.db").mkdir(parents=True)
-    nested = indexed / "src" / "pkg"
-    nested.mkdir(parents=True)
-
-    for cwd in (bare_marker, db_shaped, nested):
+    for cwd in (bare_marker, db_shaped):
         assert render(session_info(str(cwd))) == ""
+
+    # A nested Git repository is a different repository from its indexed
+    # ancestor: an indexed parent must not lend it startup guidance.
+    vendored = indexed / "vendor"
+    (vendored / ".git").mkdir(parents=True)
+    assert render(session_info(str(vendored))) == ""
+
+
+def test_indexed_hint_is_deduplicated_per_repository_root(load_plugin, tmp_path):
+    """Sibling subdirectories share one advisory; the key is the repo root.
+
+    The ``observed_startup`` key must be the repository root so the result
+    policy's passive first-touch hint is suppressed for a repo the startup
+    prompt already announced.
+    """
+    prompt = load_plugin("prompt")
+    nudge = load_plugin("nudge")
+    indexed = mark_indexed(tmp_path / "indexed")
+    (indexed / ".git").mkdir()
+    one = indexed / "apps" / "web"
+    two = indexed / "packages" / "ui"
+    one.mkdir(parents=True)
+    two.mkdir(parents=True)
+    state = nudge.AdvisoryState()
+
+    assert prompt.render_index_hint(session_info(str(one)), advisory_state=state)
+    root_key = ("prompt-session", str(indexed.resolve()))
+    assert state.seen(nudge.OBSERVED_STARTUP, root_key)
+    # A sibling subdirectory is the same repository: already observed.
+    assert state.seen(nudge.OBSERVED_STARTUP, ("prompt-session", str(indexed.resolve())))
+    assert prompt.render_index_hint(session_info(str(two)), advisory_state=state)
+    # A different session is independent.
+    other = {"cwd": str(two), "session_id": "other-session"}
+    assert prompt.render_index_hint(other, advisory_state=state)
+    assert state.seen(nudge.OBSERVED_STARTUP, ("other-session", str(indexed.resolve())))
 
 
 def test_invalid_session_cwd_or_marker_probe_error_returns_empty(
     load_plugin, tmp_path, monkeypatch,
 ):
     render = load_plugin("prompt").render_index_hint
+    paths = load_plugin("paths")
     indexed = mark_indexed(tmp_path / "indexed")
     monkeypatch.setenv("TERMINAL_CWD", str(indexed))
     monkeypatch.chdir(indexed)
-
     malformed = (
         None,
         [],
@@ -85,12 +142,12 @@ def test_invalid_session_cwd_or_marker_probe_error_returns_empty(
     )
     for info in malformed:
         assert render(info) == ""
-    assert render({}, index_present=lambda directory: True) == ""
+    assert render({}, inspect=lambda directory: paths.inspect_repo(tmp_path)) == ""
 
     def failing_probe(directory):
         raise OSError("probe failed")
 
-    assert render(session_info(str(indexed)), index_present=failing_probe) == ""
+    assert render(session_info(str(indexed)), inspect=failing_probe) == ""
 
     unindexed = tmp_path / "unindexed"
     unindexed.mkdir()
@@ -204,9 +261,14 @@ def test_unindexed_git_prompt_is_status_only_deduped_per_session_root(
         return prompt.render_index_hint(info, advisory_state=state, **kwargs)
 
     first, second = (alias / "src", subdir) if alias_first else (subdir, alias / "src")
-    for invalid in (None, "", "relative", str(tmp_path / "missing"), str(git) + "\0",
-                    str(scratch), str(scratch / ".codegraph"), str(parent / ".codegraph")):
+    for invalid in (None, "", "relative", str(tmp_path / "missing"), str(git) + "\0"):
         assert render(invalid) == ""
+    # ``scratch`` holds only a directory named ``codegraph.db``, which is not an
+    # index: it stays silent. ``parent/.codegraph`` sits inside an indexed
+    # repository, so it now inherits that root instead of staying silent.
+    for silent in (str(scratch), str(scratch / ".codegraph")):
+        assert render(silent) == ""
+    assert render(str(parent / ".codegraph")) == "\n".join(HINT_LINES)
     assert render(str(first), None) == ""
     with monkeypatch.context() as mp:
         def failing_probe(*args):

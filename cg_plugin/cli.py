@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 
-from .paths import _absolute, find_indexed_repo, resolve_tool_cwd
+from .paths import _absolute, declared_session_cwd, find_indexed_repo, resolve_tool_cwd
 
 _SYMBOL_MODES = ("query", "explore", "callers", "callees", "impact")
 _MODES = ("query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status")
@@ -67,8 +67,8 @@ def _validate(args):
     return mode, query, args.get("repo"), path
 
 
-def _command(mode, query, repo, path, terminal_cwd, getcwd):
-    cwd = resolve_tool_cwd(terminal_cwd, repo, path, getcwd)
+def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
+    cwd = resolve_tool_cwd(terminal_cwd, repo, path, getcwd, session_cwd)
     if mode == "sync":
         cwd = find_indexed_repo(cwd)
         if cwd is None:
@@ -79,7 +79,7 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd):
     argv = [mode, "-p", str(cwd)]
     if mode in ("node", "affected") and path is not None:
         # The operand that supplied a fallback cwd was relative to process cwd.
-        source = str(_absolute(path, (lambda: cwd) if terminal_cwd or repo else getcwd))
+        source = str(_absolute(path, (lambda: cwd) if terminal_cwd or repo or session_cwd else getcwd))
     else:
         source = None
     if mode == "node" and source is not None:
@@ -94,7 +94,8 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd):
     return cwd, argv
 
 
-def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd):
+def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd,
+                 session_cwd=None):
     def handler(args, **context):
         mode = "query"
         try:
@@ -104,8 +105,11 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
         except Exception as exc:
             return _failure(mode, "invalid_arguments", str(exc))
 
+        # Resolved per call, never at construction: the handler outlives many
+        # sessions on a gateway, and each one may work in a different tree.
+        declared = session_cwd if session_cwd is not None else declared_session_cwd()
         try:
-            cwd, command = _command(mode, query, repo, path, environ.get("TERMINAL_CWD"), getcwd)
+            cwd, command = _command(mode, query, repo, path, environ.get("TERMINAL_CWD"), getcwd, declared)
         except Exception as exc:
             return _failure(mode, "invalid_cwd", str(exc))
         if cwd is None:

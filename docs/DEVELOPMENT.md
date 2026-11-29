@@ -50,7 +50,7 @@ If the tool handle is `None`, middleware is still recorded, but as a pure passth
 - The schema accepts only `mode`, `query`, `repo`, and `path`.
 - Values must be non-empty strings without NUL bytes.
 - `sync` and `status` reject `query`; `node` and `affected` require `query` and/or `path`.
-- The working directory is an explicit `repo`, then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd.
+- The working directory is an explicit `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd.
 - `codegraph` is resolved with `shutil.which` on every call. Do not hardcode an absolute path.
 - `explore` has a 30-second timeout; every other mode has 10 seconds.
 - Output is capped at 24,000 characters and diagnostics at 1,024 characters.
@@ -75,8 +75,9 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
 
 `cg_plugin/prompt.py` registers one system prompt section, `codegraph.index-hint`, at `position="after_memory"` with a 400-character cap.
 
-- When `<session cwd>/.codegraph/codegraph.db` exists as a file, `render_index_hint` records `(session_id, canonical_cwd)` in `AdvisoryState` bucket `observed_startup` and returns the stable three-line `INDEX_HINT`. It does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
-- When the exact startup cwd is not directly indexed, `render_index_hint` calls `inspect_repo(directory)`. If an unindexed `.git` root (directory or worktree file) is found, it emits a one-time profile-aware status notice via `unindexed_notice` (without suggesting `codegraph init`). Non-Git directories return `""`.
+- `render_index_hint` resolves the session cwd with `inspect_repo`, the same walk-up the tool path and `NudgePolicy` use: it climbs to the first `.codegraph/codegraph.db` marker and stops at a `.git` boundary. A cwd anywhere inside the working tree (`apps/web`, a nested package, the repo root) therefore reports that repository as indexed. A nested Git repository is a different repository and gets its own verdict.
+- On an indexed verdict it records `(session_id, repository root)` in `AdvisoryState` bucket `observed_startup` and returns the stable four-line `INDEX_HINT`. The key is the resolved root, not the raw cwd, so sibling subdirectories share one advisory and the key matches the `(session_id, repo)` keys the result policy checks with `unless_seen=observed_startup`. It does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
+- On an unindexed `.git` verdict (directory or worktree file) it emits a one-time profile-aware status notice via `unindexed_notice` (without suggesting `codegraph init`), keyed the same way. Non-Git directories return `""`.
 - Probe errors are silent (`""`).
 - A callable prompt section is not available under `plugins.isolation: host`. The hint is expected only with `in_process` isolation.
 
@@ -158,7 +159,7 @@ Use disposable temporary directories (with temporary `.codegraph/codegraph.db` o
 | `plugins.isolation: in_process`, compatible core surfaces | Tool is eager, prompt hint renders, passive `_codegraph_hint` and symbol `_codegraph_nudge` may fire. |
 | `plugins.isolation: host` | In-process eager change and callable prompt hint are unavailable; tool remains a normal plugin tool. |
 | Immutable core container or changed private interface | Adapter logs once, rolls back partial changes, leaves the tool deferred. |
-| Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders at exact cwd; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to `_CAP = 3`. |
+| Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders for the cwd and any repo-root walk-up from it; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to `_CAP = 3`. |
 | Unindexed Git repo (`.git` dir or worktree file) | Startup/first-touch emits one-time passive status notice (`_codegraph_hint` or prompt notice), even if `codegraph` CLI is absent; never suggests `codegraph init`; `sync` returns `not_indexed`. |
 | Non-Git / scratch directory | No prompt hint, no `_codegraph_hint`, and no `_codegraph_nudge`; all native results stay byte-identical. |
 | Missing `codegraph` binary | Tool returns `binary_missing`; unindexed Git status notices still work; indexed `_codegraph_hint` and `_codegraph_nudge` are suppressed. |

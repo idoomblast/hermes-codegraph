@@ -51,9 +51,12 @@ The accepted fields are `mode`, `query`, `repo`, and `path`. All supplied fields
 The working directory is selected in this order:
 
 1. `repo`
-2. `TERMINAL_CWD`
-3. `path` (its parent when it is a file)
-4. the process cwd
+2. the session's declared cwd (the host's pinned runtime cwd, when the host pins one)
+3. `TERMINAL_CWD`
+4. `path` (its parent when it is a file)
+5. the process cwd
+
+A gateway keeps `TERMINAL_CWD` at its own launch directory for the whole process, so it can name a tree other than the one a given session works in. The session's declared cwd therefore outranks it; an explicit `repo` still outranks both. On a host that pins no session cwd, resolution falls back to `TERMINAL_CWD` exactly as before.
 
 An invalid selected directory is an error; it is not a reason to try another repository. Relative cwd hints resolve from the process cwd. For `node` and `affected`, a relative source path is resolved against the selected cwd, or from the process cwd if that path supplied the cwd hint. Additional `affected` paths resolve from the selected cwd. `~` is expanded.
 
@@ -95,16 +98,17 @@ After a tool registration is accepted, the plugin registers one system prompt se
 
 The startup section is rendered from the session's logical working directory:
 
-- **Indexed exact cwd:** when `<session cwd>/.codegraph/codegraph.db` is a file at that exact directory, the section emits:
+- **Indexed cwd anywhere in the tree:** the section resolves the session cwd with the same `inspect_repo` walk-up the tool path uses, climbing to the first `<repo>/.codegraph/codegraph.db` marker and stopping at a `.git` boundary. The repo root and any subdirectory of it (`apps/web`, a nested package) all count as that repository. When indexed, the section emits:
 
   ```text
-  This repository has a CodeGraph index.
-  Prefer codegraph in query mode for definitions and symbol lookup.
+  This repo has a CodeGraph index.
+  For symbol, definition, caller, callee or impact questions in this repo, call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.
   Use read_file for full-file context.
+  Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing.
   ```
 
-  It also records `(session_id, canonical_cwd)` in `observed_startup` so later cross-repo passive hints do not repeat the notice for that startup root.
-- **Unindexed Git startup:** when the exact cwd is not indexed, `inspect_repo(cwd)` walks up to check for an unindexed `.git` root (directory or worktree file). If found, `codegraph.index-hint` emits a one-time status notice (`Continue with native search and read tools.`, or `Read-only profile: continue with native search and read tools.` for read-only profiles), never suggesting `codegraph init`.
+  It also records `(session_id, repository root)` in `observed_startup` so later cross-repo passive hints do not repeat the notice for that root, and sibling subdirectories of one repository share a single advisory.
+- **Unindexed Git startup:** when the walk-up finds an unindexed `.git` root (directory or worktree file) and no index, `codegraph.index-hint` emits a one-time status notice (`Continue with native search and read tools.`, or `Read-only profile: continue with native search and read tools.` for read-only profiles), never suggesting `codegraph init`. A nested Git repository inside an indexed working tree is a different repository: it gets the status notice, not the parent's indexed hint.
 - **Non-Git or invalid cwd:** an unindexed non-Git directory, missing/relative/invalid cwd, or probe error produces `""` (silent). The check does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
 
 Core renders plugin prompt sections once when a new session's prompt is first built and persists the result verbatim. Later turns reuse the frozen startup snapshot. However, a frozen startup snapshot does not prevent a new first-touch `_codegraph_hint` in a different repository root later in the same session.
@@ -118,8 +122,8 @@ When a session touches a repository via `read_file`, `search_files`, or a qualif
 ### Lazy cross-repo discovery vs unindexed Git status
 
 - **Indexed cross-repo touch (`_codegraph_hint`):**
-  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup."` once per `(session_id, canonical_repo)`.
-  - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), including inside an indexed startup root, the plugin emits `"This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup. Use read_file for full-file context."` once per `(session_id, canonical_repo)`.
+  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"This repo has a CodeGraph index. Call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep or rg for code symbols; text search is for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing."` once per `(session_id, canonical_repo)`.
+  - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), including inside an indexed startup root, the plugin emits the same indexed hint plus `" Use read_file for full-file context."` once per `(session_id, canonical_repo)`.
   - Indexed `_codegraph_hint` requires `codegraph` on `PATH` and does not spend a `_CAP = 3` symbol tier.
 - **Unindexed Git status notice (`_codegraph_hint`):**
   - On `search_files` or a qualifying terminal read/search inside an unindexed Git repository (`.git` directory or worktree file, even when `codegraph` is not on `PATH`), the plugin emits one status notice per `(session_id, canonical_repo)`.
@@ -174,9 +178,9 @@ The symbol nudge policy is tracked per `(session_id, canonical_repo)`:
 
 | Tier | When | Text |
 | --- | --- | --- |
-| T1 | First qualifying search after a reset | This repo is indexed; try codegraph in query mode for symbol definitions. |
-| T2 | Second consecutive qualifying search | Prefer codegraph in query mode for the next symbol lookup in this repo. |
-| T3 | Third consecutive qualifying search | Use codegraph in query mode for indexed symbols; use read_file for full-file context. |
+| T1 | First qualifying search after a reset | This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep for code symbols. |
+| T2 | Second consecutive qualifying search | Still searching by text: call codegraph (query/explore/callers/callees/impact) BEFORE search_files or grep for code symbols. |
+| T3 | Third consecutive qualifying search | Stop using search_files or rg for code symbols here: call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing. |
 
 After the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
 

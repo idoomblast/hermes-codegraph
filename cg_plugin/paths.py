@@ -16,12 +16,32 @@ def _absolute(value, getcwd):
     return path.resolve()
 
 
-def resolve_tool_cwd(terminal_cwd, repo, path, getcwd):
+def declared_session_cwd():
+    """The host's declared cwd for this session, or ``None``.
+
+    ``TERMINAL_CWD`` is process-global: a gateway keeps it at its own launch
+    directory, so it can name a tree other than the one this session works in.
+    The host pins the session's real cwd in a ContextVar (``agent.runtime_cwd``);
+    read it defensively so the plugin still works on a host without one.
+    """
+    try:
+        from agent.runtime_cwd import scoped_session_cwd
+        return scoped_session_cwd().strip() or None
+    except Exception:
+        return None
+
+
+def resolve_tool_cwd(terminal_cwd, repo, path, getcwd, session_cwd=None):
     # An explicit repo is a stronger signal than the ambient terminal cwd. A
     # gateway can keep TERMINAL_CWD at its launch directory while a tool call
     # names a different repository; repo must win or the tool inspects the
     # wrong tree.
-    base = repo or terminal_cwd
+    #
+    # The session's own cwd outranks TERMINAL_CWD for the same reason: the
+    # process-global env var is one directory for every session in the process,
+    # so a session working in an indexed repo under another tree must not be
+    # silently pointed at the gateway's launch directory.
+    base = repo or session_cwd or terminal_cwd
     if base is not None:
         directory = _absolute(base, getcwd)
     elif path is not None:

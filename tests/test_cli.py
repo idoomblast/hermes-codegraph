@@ -180,6 +180,29 @@ def test_explicit_repo_wins_over_ambient_terminal_cwd(cli, tmp_path):
     assert calls[0][1]["cwd"] == str(repo)
 
 
+def test_session_cwd_wins_over_ambient_terminal_cwd(cli, tmp_path):
+    """The gateway's process-global TERMINAL_CWD must not decide another session's tree."""
+    _, handler, calls, _, env = cli
+    launch = tmp_path / "launch"
+    session = tmp_path / "session"
+    (session / ".codegraph").mkdir(parents=True)
+    (session / ".codegraph" / "codegraph.db").touch()
+    launch.mkdir()
+    env["TERMINAL_CWD"] = str(launch)
+
+    # No repo named: the session cwd decides, not the launch dir.
+    result = json.loads(handler(session_cwd=str(session))({"mode": "status"}))
+    assert result["ok"]
+    assert calls[0][0] == [BIN, "status", "--", str(session)]
+
+    # An explicit repo still overrides the session cwd.
+    other = tmp_path / "other"
+    other.mkdir()
+    calls.clear()
+    assert json.loads(handler(session_cwd=str(session))({"mode": "status", "repo": str(other)}))["ok"]
+    assert calls[0][0] == [BIN, "status", "--", str(other)]
+
+
 def test_tool_schema_is_one_function_with_all_modes(cli):
     module, *_ = cli
     assert set(module.SCHEMA) == {"name", "description", "parameters"}

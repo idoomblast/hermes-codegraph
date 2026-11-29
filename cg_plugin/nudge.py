@@ -21,12 +21,26 @@ from .search_intent import (
 FIELD = "_codegraph_nudge"
 HINT_FIELD = "_codegraph_hint"
 
-_INDEXED_HINT = "This repository has a CodeGraph index. Use codegraph in query mode for symbol lookup."
+_INDEXED_HINT = (
+    "This repo has a CodeGraph index. Call codegraph (query/explore/callers/callees/impact) "
+    "BEFORE search_files, grep or rg for code symbols; text search is for non-code files "
+    "(*.md, *.yaml, *.json) or after codegraph returns nothing."
+)
 _READ_HINT = _INDEXED_HINT + " Use read_file for full-file context."
 
-T1 = ("This repo is indexed; try codegraph in query mode for symbol definitions.")
-T2 = "Prefer codegraph in query mode for the next symbol lookup in this repo."
-T3 = ("Use codegraph in query mode for indexed symbols; use read_file for full-file context.")
+T1 = (
+    "This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "for code symbols."
+)
+T2 = (
+    "Still searching by text: call codegraph (query/explore/callers/callees/impact) BEFORE "
+    "search_files or grep for code symbols."
+)
+T3 = (
+    "Stop using search_files or rg for code symbols here: call codegraph "
+    "(query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after "
+    "codegraph returns nothing."
+)
 _TIERS = (T1, T2, T3)
 
 _CAP = 3

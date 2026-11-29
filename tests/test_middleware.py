@@ -6,7 +6,10 @@ import logging
 import pytest
 
 FIELD = "_codegraph_nudge"
-T1 = ("This repo is indexed; try codegraph in query mode for symbol definitions.")
+T1 = (
+    "This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "for code symbols."
+)
 
 
 class FakeIntent:
@@ -517,7 +520,7 @@ def test_registered_prompt_and_result_share_unindexed_advisory_dedupe(
         assert call("new") is result
         assert json.loads(call("result-first"))["_codegraph_hint"] == notice
         assert render("result-first", alias) == ""
-        assert render("s", parent).startswith("This repository has a CodeGraph index.")
+        assert render("s", parent).startswith("This repo has a CodeGraph index.")
         assert call("s") is result
 
         def broken_probe(*a):
