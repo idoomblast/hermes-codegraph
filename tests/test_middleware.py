@@ -7,7 +7,7 @@ import pytest
 
 FIELD = "_codegraph_nudge"
 T1 = (
-    "This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep "
     "for code symbols."
 )
 
@@ -28,7 +28,7 @@ def _policy(load_plugin, repo="/repo"):
     module = _nudge_module(load_plugin)
 
     def classifier(tool_name, args, **kw):
-        # Mirror the real classifier's conservative gate: only single-symbol
+        # Mirror the real classifier's conservative gate: only symbol
         # search_files / terminal calls qualify.
         if tool_name == "search_files":
             pat = args.get("pattern") if isinstance(args, dict) else None

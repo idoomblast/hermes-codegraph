@@ -3,8 +3,8 @@
 The classifier inspects only the tool name, its arguments and the process
 environment. It never executes the search command, examines result metadata,
 or consults index contents. It returns an immutable ``SearchIntent`` or
-``None`` for anything that is not a confidently single-symbol search inside an
-indexed repo.
+``None`` for anything that is not a confident symbol search (one identifier or
+an alternation of identifiers) inside an indexed repo.
 
 Re-exported here for dependency injection: ``find_indexed_repo``.
 """
@@ -105,13 +105,95 @@ def _string_or_none(value) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
+# Models batch symbol lookups into one regex alternation (`a|b|c`). Each
+# alternative must name an identifier, optionally member-qualified by literal
+# dots (`API.PRODUCT`, `.poll`), with an optional literal call suffix `(` or
+# `()` and optional `\b` boundaries. Any other syntax in any alternative makes
+# the whole pattern a text search.
+_QUALIFIED_NAME = re.compile(r"\.?((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*)(?:\(\)?)?")
+_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_BOUNDARY = object()
+_ALTERNATION = object()
+# Escapes that stand for a literal, a word boundary or (GNU basic regex) the
+# alternation operator; classes, groups, anchors and back-references do not.
+_REGEX_ESCAPES = {
+    "basic": {"b": _BOUNDARY, ".": ".", "|": _ALTERNATION},
+    "extended": {"b": _BOUNDARY, ".": ".", "(": "(", ")": ")"},
+}
+# Basic regex parentheses are literal; extended ones open a group.
+_REGEX_LITERALS = {"basic": frozenset("()"), "extended": frozenset()}
+
+
+def _regex_alternatives(pattern, dialect):
+    """Split ``pattern`` on its dialect's alternation, or None for other syntax."""
+    escapes = _REGEX_ESCAPES[dialect]
+    alternatives, current = [], []
+    pos = 0
+    while pos < len(pattern):
+        char = pattern[pos]
+        pos += 1
+        if char == "\\":
+            token = escapes.get(pattern[pos]) if pos < len(pattern) else None
+            pos += 1
+            if token is None:
+                return None
+        elif char == "|" and dialect == "extended":
+            token = _ALTERNATION
+        elif char in _WORD_CHARS or char in _REGEX_LITERALS[dialect]:
+            token = char
+        else:
+            return None
+        if token is _ALTERNATION:
+            alternatives.append(current)
+            current = []
+        else:
+            current.append(token)
+    alternatives.append(current)
+    return alternatives
+
+
+def _alternative_names(tokens):
+    """The dotted name parts one alternative looks up, or None."""
+    if tokens[:1] == [_BOUNDARY]:
+        tokens = tokens[1:]
+    if tokens[-1:] == [_BOUNDARY]:
+        tokens = tokens[:-1]
+    if any(token is _BOUNDARY for token in tokens):
+        return None
+    match = _QUALIFIED_NAME.fullmatch("".join(tokens))
+    return match.group(1).split(".") if match else None
+
+
+def _pattern_symbol(pattern, dialect):
+    """The first symbol ``pattern`` looks up, or None for a text search.
+
+    ``dialect`` is ``basic`` (grep), ``extended`` (egrep, grep -E, rg, ag, ack,
+    search_files) or ``fixed`` (-F, fgrep: a plain identifier only). A config
+    word in any looked-up name raises ValueError: that search is after
+    configuration, not code.
+    """
+    if dialect == "fixed":
+        names = [[pattern]] if _SYMBOL.fullmatch(pattern) else []
+    else:
+        names = [_alternative_names(tokens) for tokens in _regex_alternatives(pattern, dialect) or []]
+        if not all(names):
+            return None
+    if not names:
+        return None
+    if any(part.lower() in _CONFIG_WORDS for name in names for part in name):
+        raise ValueError("config word in search pattern")
+    return names[0][-1]
+
+
 def _search_files_symbol(args):
     pattern = args.get("pattern")
-    if (isinstance(pattern, str) and _SYMBOL.fullmatch(pattern)
-            and pattern.lower() not in _CONFIG_WORDS
+    if (isinstance(pattern, str)
             and args.get("target", "content") == "content"
             and args.get("output_mode", "content") in ("content", None)):
-        return pattern
+        try:
+            return _pattern_symbol(pattern, "extended")
+        except ValueError:
+            return None
     return None
 
 
@@ -264,8 +346,11 @@ def _skip_heredoc(text, pos, delimiter, strip_tabs, quoted):
     raise ValueError("unterminated heredoc")
 
 
-def _scan_segments(text):
-    """Separate syntactic operators before quote removal loses that distinction."""
+def _scan_segments(text, home=None):
+    """Separate syntactic operators before quote removal loses that distinction.
+
+    An unquoted word-leading ``~`` or ``~/`` expands to ``home``, as Bash would.
+    """
     argv, word, pending, segments = [], [], [], []
     quote = ""
     started = quoted_word = raw_include = has_heredoc = False
@@ -347,9 +432,17 @@ def _scan_segments(text):
             argv.clear()
             has_heredoc = False
         else:
-            if ch in "()" or (awaiting is None and (
-                ch in "$`{}\r" or (ch == "~" and not started)
-            )):
+            if ch == "~" and awaiting is None and not started:
+                # Only a bare `~` or a `~/` prefix; `~user`, `~+`, `~-` and a
+                # quoted suffix select other directories.
+                if pos < len(text) and text[pos] not in "/ \t\n;|&<>":
+                    raise ValueError("unsupported tilde prefix")
+                if not (isinstance(home, str) and os.path.isabs(home) and "\0" not in home):
+                    raise ValueError("tilde without an absolute HOME")
+                started = True
+                word.extend(home)
+                continue
+            if ch in "()" or (awaiting is None and ch in "$`{}\r"):
                 raise ValueError("unsupported shell syntax")
             if awaiting is None and ch in "*?[]":
                 if word[:10] != list("--include="):
@@ -567,10 +660,12 @@ _SEARCH_FLAGS = _short("nwiHF") | {
     "--line-number", "--fixed-strings", "--word-regexp", "--ignore-case", "--with-filename",
 }
 _RECURSIVE = {"-r", "-R", "--recursive"}
+_EXTENDED = {"-E", "--extended-regexp"}
+_FIXED = {"-F", "--fixed-strings"}
 _CONTEXT = {"-A", "-B", "-C", "--after-context", "--before-context", "--context"}
 _PATTERN = {"-e", "--regexp"}
 _SEARCH_OPTIONS = {
-    **{name: (_RECURSIVE, {"--include"}) for name in _GREP_FAMILY},
+    **{name: (_RECURSIVE | _EXTENDED, {"--include"}) for name in _GREP_FAMILY},
     "rg": (set(), {"-g", "--glob"}),
     "ag": ({"-r", "--recursive"}, set()),
     "ack": ({"-r", "-R", "--recursive"}, set()),
@@ -591,7 +686,7 @@ def _search_operands(program, body):
     extra_flags, glob_flags = _SEARCH_OPTIONS[program]
     options, operands = _parse_options(body, _SEARCH_FLAGS | extra_flags, _CONTEXT | _PATTERN | glob_flags)
     patterns = []
-    recursive = False
+    flags = set()
     for flag, value in options:
         if isinstance(value, _RawInclude):
             raise ValueError("pathname expansion in option operand")
@@ -601,14 +696,22 @@ def _search_operands(program, body):
             raise ValueError("not a source filter")
         if flag in _PATTERN:
             patterns.append(value)
-        recursive |= flag in _RECURSIVE
+        flags.add(flag)
     if not patterns and operands:
         patterns.append(operands.pop(0))
-    if len(patterns) != 1 or not _SYMBOL.fullmatch(patterns[0]) or patterns[0].lower() in _CONFIG_WORDS:
-        raise ValueError("not a single source symbol")
-    if not operands and program in _GREP_FAMILY and not recursive:
+    if not patterns or any(isinstance(pattern, _RawInclude) for pattern in patterns):
+        raise ValueError("no literal search pattern")
+    if not operands and program in _GREP_FAMILY and not flags & _RECURSIVE:
         raise ValueError("implicit stdin")
-    return patterns[0], operands or ["."]
+    if program == "fgrep" or flags & _FIXED:
+        dialect = "fixed"
+    elif program == "grep" and not flags & _EXTENDED:
+        dialect = "basic"
+    else:
+        dialect = "extended"
+    # Every pattern is checked for config words; only a lone one is a lookup.
+    symbols = [_pattern_symbol(pattern, dialect) for pattern in patterns]
+    return (symbols[0] if len(symbols) == 1 else None), operands or ["."]
 
 
 # Script grammars are allowlists: no sed commands or awk actions that open
@@ -765,6 +868,12 @@ def _validate_pipeline(pipeline, cdpath):
     if program in _SEARCH_OPTIONS:
         kind = "search"
         symbol, operands = _search_operands(program, body)
+        if symbol is None:
+            # A text search is vetted like any search but routes nothing, so it
+            # no longer discards the symbol searches beside it in a chain.
+            for operand in operands:
+                _check_target_operand(operand)
+            return _Pipeline("neutral", None, [], directories, replaces_shell)
     elif program in _READER_OPTIONS and program != "wc":
         kind, symbol = "read", None
         operands = _reader_operands(program, body)
@@ -851,8 +960,9 @@ def inspect_terminal_call(args, *, environ, getcwd, check_target=None) -> Option
         if (len(command) > _MAX_COMMAND_BYTES or len(command.encode("utf-8")) > _MAX_COMMAND_BYTES
                 or "\0" in command):
             return None
-        segments = _scan_segments(command)
-        cdpath = environ.get("CDPATH") if hasattr(environ, "get") else None
+        has_get = hasattr(environ, "get")
+        segments = _scan_segments(command, home=environ.get("HOME") if has_get else None)
+        cdpath = environ.get("CDPATH") if has_get else None
         chains = list(_and_or_lists(segments, cdpath))
         cwd = _terminal_workdir(args, environ, getcwd)
 

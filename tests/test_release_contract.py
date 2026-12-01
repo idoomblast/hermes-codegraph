@@ -139,3 +139,12 @@ def test_v020_contributing_allows_only_the_passive_native_read_hint():
         and "verified" in norm
         and "byte-identical" in norm
     )
+
+
+def test_usage_quotes_the_live_advisory_wording(load_plugin):
+    nudge = load_plugin("nudge")
+    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    for tier in (nudge.T1, nudge.T2, nudge.T3):
+        assert f"`{tier}`" in usage, f"docs/USAGE.md tier table is stale: {tier!r}"
+    heading, advisory = nudge._INDEXED_HINT.split("\n")
+    assert f'"{heading}\\n{advisory}"' in usage, "docs/USAGE.md indexed hint text is stale"

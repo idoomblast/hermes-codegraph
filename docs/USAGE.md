@@ -122,7 +122,7 @@ When a session touches a repository via `read_file`, `search_files`, or a qualif
 ### Lazy cross-repo discovery vs unindexed Git status
 
 - **Indexed cross-repo touch (`_codegraph_hint`):**
-  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"This repo has a CodeGraph index. Call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep or rg for code symbols; text search is for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing."` once per `(session_id, canonical_repo)`.
+  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"# Exploring Codebase (MANDATORY)\nThis repo has a CodeGraph index. **You Must** Call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep or rg for code symbols; text search is for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing."` (a heading line, then the advisory) once per `(session_id, canonical_repo)`.
   - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), including inside an indexed startup root, the plugin emits the same indexed hint plus `" Use read_file for full-file context."` once per `(session_id, canonical_repo)`.
   - Indexed `_codegraph_hint` requires `codegraph` on `PATH` and does not spend a `_CAP = 3` symbol tier.
 - **Unindexed Git status notice (`_codegraph_hint`):**
@@ -149,7 +149,7 @@ When a `search_files` or qualifying static terminal symbol search inside an inde
 A call qualifies only when all of the following hold:
 
 - **`search_files`**:
-  - For symbol nudges (`_codegraph_nudge`): `pattern` is a full-match non-config ASCII identifier `[A-Za-z_][A-Za-z0-9_]*`; `target` defaults to or is `content`; `output_mode` is `content` (or omitted); `path` (default `.`) is not a config/text-only path or glob; `file_glob` (when set) is a simple filename glob, not multiline, shell, or config-only.
+  - For symbol nudges (`_codegraph_nudge`): `pattern` names identifiers, either one full-match non-config ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` or a regex alternation of them (`pollOrders|startPolling`). Each alternative may be member-qualified with escaped dots (`API_ENDPOINTS\.PRODUCT`, `\.poll`), end in an escaped call suffix (`\(` or `\(\)`), and carry `\b` at either end. Any other regex syntax in any alternative makes the pattern a text search, and a config word in any name skips the nudge. `target` defaults to or is `content`; `output_mode` is `content` (or omitted); `path` (default `.`) is not a config/text-only path or glob; `file_glob` (when set) is a simple filename glob, not multiline, shell, or config-only.
   - For passive first-touch `_codegraph_hint` (indexed cross-repo or unindexed Git): `target="files"` (simple filename glob) and `output_mode` of `files_only` or `count` also qualify as repository touches without spending a symbol tier.
   - Config/text clues are rejected case-insensitively: `.env` and `.env.*`, `config`/`configs`/`settings`/`docs` path components (including filenames whose stem matches such as `settings.py` or `config.yaml`), and `*.json`/`*.yaml`/`*.yml`/`*.toml`/`*.ini`/`*.cfg`/`*.conf`/`*.md`/`*.txt` and their concrete files.
 - **`terminal` (static foreground calls under 8 KiB)**:
@@ -158,7 +158,9 @@ A call qualifies only when all of the following hold:
   - **Explicit read-only and search examples:**
     - `cd repo && rg -n -A 3 Widget src | head -40`
     - `sed -n '1,50p' src/main.py`
-  - **Allowed options and syntax:** shared flags `-nwiHF` / `--line-number` / `--fixed-strings` / `--word-regexp` / `--ignore-case` / `--with-filename`, recursive flags (`-r`/`-R`/`--recursive` where supported), context `-A`/`-B`/`-C` (`--after-context`/`--before-context`/`--context`) with decimal counts, `-e`/`--regexp` (single symbol), grep `--include=...` / rg `-g`/`--glob` with simple source globs (`*.ext` or literal filenames), `head`/`tail` numeric shorthand (`-50`), `sed -n` print/quit scripts (`1,50p`, `10q`), and `awk` `NR`/`FNR` print-only scripts (`NR<=50{print}`).
+  - **Allowed options and syntax:** shared flags `-nwiHF` / `--line-number` / `--fixed-strings` / `--word-regexp` / `--ignore-case` / `--with-filename`, recursive flags (`-r`/`-R`/`--recursive` where supported), context `-A`/`-B`/`-C` (`--after-context`/`--before-context`/`--context`) with decimal counts, `-e`/`--regexp` (one pattern; several make a text search), grep-family `-E`/`--extended-regexp`, grep `--include=...` / rg `-g`/`--glob` with simple source globs (`*.ext` or literal filenames), `head`/`tail` numeric shorthand (`-50`), `sed -n` print/quit scripts (`1,50p`, `10q`), and `awk` `NR`/`FNR` print-only scripts (`NR<=50{print}`).
+  - **Pattern dialects:** a search pattern follows the same identifier grammar as `search_files`, read in the searcher's own dialect. `grep` is basic regex (`\|` alternates and `(`/`)` are literal), `egrep`, `grep -E`, `rg`, `ag` and `ack` are extended regex (`|` alternates and `\(`/`\)` are literal), and `-F`/`--fixed-strings`/`fgrep` match one plain identifier.
+  - **Text-search legs:** in a chain, a read-only search whose pattern is not a symbol (a regex, several `-e` patterns) is validated like any search (options, operands, config targets) but routes nothing. It no longer discards the symbol searches in other legs, and a chain whose only searches are text searches gets no symbol nudge.
 - All resolved target anchors must exist on disk and resolve to the same `RepoStatus` (same indexed repository or same unindexed Git repository, found by walking up to `.codegraph/codegraph.db` or `.git`, without symlink repository-boundary escapes).
 
 The classifier never executes the search command, examines result metadata, consults index contents, or auto-initializes or auto-syncs an index. Not every identifier-shaped word is treated as reliably symbolic; unknown natural-language cases are a heuristic limitation and are skipped.
@@ -167,10 +169,10 @@ The classifier never executes the search command, examines result metadata, cons
 
 No `_codegraph_nudge` or `_codegraph_hint` is added, and the original result is returned unchanged, for:
 
-- **Remote, dynamic, or malformed syntax:** remote/URI targets containing `:` or starting with `//`; path-qualified commands (`/usr/bin/rg`); `$`, `` ` ``, subshells `()`, brace expansions `{}`, leading `~`, unquoted glob metacharacters (`*?[]`) outside grep `--include=`; active `$`/` `` ` inside double quotes or unquoted heredocs; malformed quotes, dangling escapes, unfinished connectors, commands over 8 KiB, NUL bytes, or non-false `background`.
+- **Remote, dynamic, or malformed syntax:** remote/URI targets containing `:` or starting with `//`; path-qualified commands (`/usr/bin/rg`); `$`, `` ` ``, subshells `()`, brace expansions `{}`, `~user`/`~+`/`~-` or quoted-suffix tilde prefixes (an unquoted word-leading `~` or `~/` expands to the call environment's absolute `HOME`; without one the call is skipped), unquoted glob metacharacters (`*?[]`) outside grep `--include=`; active `$`/` `` ` inside double quotes or unquoted heredocs; malformed quotes, dangling escapes, unfinished connectors, commands over 8 KiB, NUL bytes, or non-false `background`.
 - **Unsupported redirections and pipelines:** `<`, `>`, numeric input descriptors (`0<`), non-filter pipeline stages, `wc` as a standalone reader, or `sed`/`awk` scripts outside the print-only allowlist.
 - **Ambiguous or restricted paths:** config/docs components, stems, or suffixes; `CDPATH` ambiguity on bare relative `cd`/`pushd`; `..` traversal across a symlinked logical cwd whose logical parent differs from its physical parent; symlinks crossing repository boundaries; or targets spanning multiple repositories.
-- **Non-symbol / non-indexed exclusions:** regex or multi-word patterns, `target="files"`, `files_only`/`count`, unknown flags, implicit-stdin grep, unindexed Git repos (no symbol `_codegraph_nudge`; only one passive `_codegraph_hint`), marker-only `.codegraph` directories without `codegraph.db`, and non-Git directories (completely silent). A `codegraph` call itself resets the streak but returns its own result unchanged.
+- **Non-symbol / non-indexed exclusions:** regex patterns other than identifier alternations, multi-word patterns, `target="files"`, `files_only`/`count`, unknown flags, implicit-stdin grep, unindexed Git repos (no symbol `_codegraph_nudge`; only one passive `_codegraph_hint`), marker-only `.codegraph` directories without `codegraph.db`, and non-Git directories (completely silent). A `codegraph` call itself resets the streak but returns its own result unchanged.
 
 ### Tiers, reset, and cap
 
@@ -178,9 +180,9 @@ The symbol nudge policy is tracked per `(session_id, canonical_repo)`:
 
 | Tier | When | Text |
 | --- | --- | --- |
-| T1 | First qualifying search after a reset | This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep for code symbols. |
-| T2 | Second consecutive qualifying search | Still searching by text: call codegraph (query/explore/callers/callees/impact) BEFORE search_files or grep for code symbols. |
-| T3 | Third consecutive qualifying search | Stop using search_files or rg for code symbols here: call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing. |
+| T1 | First qualifying search after a reset | `This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep for code symbols.` |
+| T2 | Second consecutive qualifying search | `Still searching by text: **You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files or grep for code symbols.` |
+| T3 | Third consecutive qualifying search | `Stop using search_files or rg for code symbols here: **You Must** call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing.` |
 
 After the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
 

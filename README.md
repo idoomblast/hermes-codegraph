@@ -141,9 +141,9 @@ Across repositories in the same session, eligible first-touch `read_file`, `sear
 
 ## Search nudge
 
-When a `search_files` or qualifying terminal `grep`/`rg`/`ag`/`ack` call is a conservative single-symbol lookup inside an indexed repository (including allowlisted wrappers and stdin-filter pipelines such as `| head`), the plugin inserts one advisory `_codegraph_nudge` string field into the result JSON while preserving any trailing `agents-md-injector` footer. The search still runs and returns its complete result; nothing is blocked.
+When a `search_files` or qualifying terminal `grep`/`rg`/`ag`/`ack` call is a conservative symbol lookup (one identifier, or an alternation of identifiers such as `pollOrders|startPolling`) inside an indexed repository (including allowlisted wrappers and stdin-filter pipelines such as `| head`), the plugin inserts one advisory `_codegraph_nudge` string field into the result JSON while preserving any trailing `agents-md-injector` footer. The search still runs and returns its complete result; nothing is blocked.
 
-The nudge is limited to three annotations per session and repository (`_codegraph_hint` does not spend a symbol tier). A `codegraph` call resets the streak but does not replenish the lifetime cap. Regex, multi-word, filename, config/text, unsupported redirects/pipes, and non-indexed symbol searches skip `_codegraph_nudge`.
+The nudge is limited to three annotations per session and repository (`_codegraph_hint` does not spend a symbol tier). A `codegraph` call resets the streak but does not replenish the lifetime cap. Other regex, multi-word, filename, config/text, unsupported redirects/pipes, and non-indexed symbol searches skip `_codegraph_nudge`; a text-search leg in a shell chain is validated but no longer hides the symbol searches beside it.
 
 See [docs/USAGE.md](docs/USAGE.md#search-nudge) for the exact grammar, passive hints, tiers, and skip classes.
 

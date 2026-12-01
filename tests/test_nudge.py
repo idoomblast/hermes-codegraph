@@ -8,15 +8,15 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 T1 = (
-    "This repo is indexed. Call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep "
     "for code symbols."
 )
 T2 = (
-    "Still searching by text: call codegraph (query/explore/callers/callees/impact) BEFORE "
+    "Still searching by text: **You must** call codegraph (query/explore/callers/callees/impact) BEFORE "
     "search_files or grep for code symbols."
 )
 T3 = (
-    "Stop using search_files or rg for code symbols here: call codegraph "
+    "Stop using search_files or rg for code symbols here: **You Must** call codegraph "
     "(query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after "
     "codegraph returns nothing."
 )
@@ -834,3 +834,29 @@ def test_codegraph_result_returned_unchanged(load_plugin):
     out = policy.maybe_annotate("codegraph", {"mode": "query"}, result,
                                 session_id="s1", tool_call_id="cg")
     assert out is None
+
+
+# ---------------------------------------------------------------------------
+# live-probe search shapes reach the symbol tiers through the real classifier
+# ---------------------------------------------------------------------------
+
+
+def test_live_probe_search_shapes_reach_symbol_tiers(load_plugin, tmp_path):
+    module = load_plugin("nudge")
+    repo = tmp_path / "repo"
+    _source_file(repo)
+    policy = module.NudgePolicy(which=lambda _: "/bin/codegraph")
+    wrap = module.make_tool_execution_middleware(policy)
+    terminal_result = '{"output":"src/main.py:1:Widget","exit_code":0}'
+
+    def tier(tool, args, result):
+        out = _dispatch(wrap, tool, args, result, session_id="s", cwd=str(repo),
+                        environ={"HOME": str(tmp_path)}, getcwd=lambda: str(repo))
+        return json.loads(out).get(FIELD)
+
+    alternation = {"pattern": "startOrderPolling|pollOrders\\(", "path": str(repo), "file_glob": "*.py"}
+    assert tier("search_files", alternation, _search_result()) == T1
+    tilde_basic = {"command": "cd ~/repo && grep -rn 'Widget\\|Gadget' src | head -5"}
+    assert tier("terminal", tilde_basic, terminal_result) == T2
+    regex_leg_first = {"command": "rg 'W.*get' src; rg -n 'Gadget|Widget' src"}
+    assert tier("terminal", regex_leg_first, terminal_result) == T3

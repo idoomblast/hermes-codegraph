@@ -2,8 +2,9 @@
 
 The classifier never executes the search command or consults result metadata.
 It inspects only the tool name and arguments plus the process environment to
-decide whether a call is a conservative single-symbol search inside an indexed
-repo, returning an immutable ``SearchIntent`` or ``None``.
+decide whether a call is a conservative symbol search (one identifier or an
+alternation of identifiers) inside an indexed repo, returning an immutable
+``SearchIntent`` or ``None``.
 """
 
 import os
@@ -103,6 +104,39 @@ def test_search_files_rejects_non_symbol_intent(load_plugin, tmp_path, args, rea
         environ={"TERMINAL_CWD": str(repo)}, getcwd=lambda: str(tmp_path),
     )
     assert intent is None, f"expected None for {reason}: got {intent!r}"
+
+
+# Alternations captured from live probes (deepseek-v4.1-flash exploring a JS repo):
+# models batch several identifiers into one regex instead of one search per symbol.
+@pytest.mark.parametrize(("pattern", "symbol"), [
+    ("startOrderPolling|pollOrders|processNewChats|startChatPolling|mainSystem", "startOrderPolling"),
+    ("poll\\(|pollOrders|startOrderPolling|startPolling|processNewChats|requestOrderData|"
+     "requestChatData|handleClose|checkStatus|getStatus|clearCache|initialize\\(\\)", "poll"),
+    ("mainSystem|autoReply|sheetDbKey|nexusAgentKey|processingOrders|failedOrders", "mainSystem"),
+    ("\\bclearCache\\b|aiResponse", "clearCache"),
+    ("API_ENDPOINTS\\.PRODUCT\\b|checkStatus\\(", "PRODUCT"),
+    ("\\.poll\\(", "poll"),
+    ("getStats\\(\\)", "getStats"),
+])
+def test_search_files_accepts_identifier_alternation(load_plugin, tmp_path, pattern, symbol):
+    repo = _make_index(tmp_path)
+    args = {"pattern": pattern, "path": str(repo), "file_glob": "*.js", "output_mode": "content",
+            "limit": 60}
+    intent = _classify(load_plugin, "search_files", args, environ={}, getcwd=lambda: str(tmp_path))
+    assert intent == (symbol, repo)
+
+
+@pytest.mark.parametrize("pattern", [
+    "product-edit\\.css|MODEL_ID|API_ENDPOINTS\\.PRODUCT\\b",  # live probe: a filename alternative
+    "TODO|load.*config", "foo|", "|foo", "foo||bar", "loadConfig|env", "Widget|Settings",
+    "process\\.env", "(foo|bar)", "foo | bar", "foo.bar", "foo\\(bar", "foo\\)", "\\bfoo\\b\\b",
+    "foo\\|bar", "foo(", "\\b|foo",
+])
+def test_search_files_rejects_alternation_with_a_non_symbol_alternative(load_plugin, tmp_path, pattern):
+    repo = _make_index(tmp_path)
+    intent = _classify(load_plugin, "search_files", {"pattern": pattern, "path": str(repo)},
+                       environ={}, getcwd=lambda: str(tmp_path))
+    assert intent is None, f"expected None for {pattern!r}: got {intent!r}"
 
 
 def test_search_files_unindexed_repo_is_quiet(load_plugin, tmp_path):
@@ -750,4 +784,126 @@ def test_terminal_vetoes_invalid_timeout_signal(load_plugin, source_repo, option
 def test_terminal_accepts_timeout_signal_names_and_numbers(load_plugin, source_repo, signal):
     assert _terminal(load_plugin, source_repo, f"timeout --signal={signal} 2s rg Widget src") == (
         "Widget", source_repo,
+    )
+
+
+# ---------------------------------------------------------------------------
+# regex alternation, non-symbol legs and tilde (shapes from live probes)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("command", "symbol"), [
+    ("rg -n 'pollOrders|startOrderPolling' src", "pollOrders"),
+    ("egrep -rn 'pollOrders|startOrderPolling' src", "pollOrders"),
+    ("grep -rnE 'pollOrders|startOrderPolling' src", "pollOrders"),
+    ("grep -rn 'pollOrders\\|startOrderPolling' src", "pollOrders"),
+    ("grep -rn '\\.poll(\\|startPolling' src", "poll"),
+    ("grep -rn 'checkStatus()' src", "checkStatus"),
+    ("rg 'checkStatus\\(\\)|\\bgetStats\\b' src", "checkStatus"),
+    ("ag 'API_ENDPOINTS\\.PRODUCT' src", "PRODUCT"),
+])
+def test_terminal_accepts_identifier_alternation_in_each_regex_dialect(
+    load_plugin, source_repo, command, symbol,
+):
+    assert _terminal(load_plugin, source_repo, command) == (symbol, source_repo)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -rn 'pollOrders|startOrderPolling' src",   # BRE: a bare '|' is a literal
+    "rg 'pollOrders\\|startOrderPolling' src",       # rg: '\|' is an escaped literal
+    "grep -F 'pollOrders\\|startOrderPolling' src",  # fixed strings never alternate
+    "rg -F 'pollOrders|startOrderPolling' src",
+    "fgrep -r 'pollOrders|startOrderPolling' src",
+    "grep -rn 'checkStatus\\(' src",                 # BRE: '\(' opens a group
+    "rg 'checkStatus(' src",                         # ERE: '(' opens a group
+    "rg -F 'checkStatus(' src",
+    "rg 'Widget|' src", "rg 'params.type|type,' src",
+])
+def test_terminal_alternation_respects_dialect_and_rejects_non_symbols(load_plugin, source_repo, command):
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+def test_terminal_non_symbol_search_leg_no_longer_vetoes_the_chain(load_plugin, source_repo):
+    # Live probe: one regex leg after valid symbol legs used to discard the whole command.
+    (source_repo / "services").mkdir()
+    (source_repo / "services/api.service.js").touch()
+    command = (
+        f"cd {source_repo} && echo 'clearCache in api.service:' && grep -n \"clearCache\" "
+        "services/api.service.js || echo '(tidak ada)'; echo '--- handleClose refs:' && "
+        "grep -rn \"handleClose\" --include=*.js . ; echo '--- type param sendReply:' && "
+        "grep -n \"params.type\\|type,\" services/api.service.js | head -20"
+    )
+    assert _terminal(load_plugin, source_repo.parent, command) == ("clearCache", source_repo)
+    for command in ("rg 'Widget.*' src; rg Widget src", "rg -e Widget -e Other src; rg Widget src",
+                    "grep -n 'a.b' src/main.py | head -5 && rg Widget src"):
+        assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo), command
+
+
+@pytest.mark.parametrize("command", ["rg 'Widget.*' src", "grep -rn 'params.type\\|type,' src"])
+def test_terminal_non_symbol_search_leg_adds_no_anchor(load_plugin, source_repo, command):
+    assert _inspect(load_plugin, source_repo, command) is None
+    assert _inspect(load_plugin, source_repo, f"cat src/main.py; {command}") == (
+        "read", None, (source_repo / "src/main.py",),
+    )
+
+
+@pytest.mark.parametrize("leg", [
+    "rg 'a.b' config/app.py", "rg 'a.b' host:remote", "rg ENV src", "rg 'Widget|config' src",
+    "rg '\\benv\\b' src", "grep 'a.b'", "rg --files src", "rg -l 'a.b' src", "rg 'a.b' src > out",
+])
+def test_terminal_non_symbol_search_leg_is_still_validated(load_plugin, source_repo, leg):
+    assert _terminal(load_plugin, source_repo, f"{leg}; rg Widget src") is None
+    assert _terminal(load_plugin, source_repo, f"rg Widget src; {leg}") is None
+
+
+@pytest.fixture
+def tilde_tree(tmp_path):
+    """HOME is ``h``; siblings catch a wrong expansion of ``~user``/``~+``/``~-``."""
+    (tmp_path / "h").mkdir()
+    for parent in ("h", "hroot", "h+", "h-", "relative"):
+        (tmp_path / parent).mkdir(exist_ok=True)
+        repo = _make_index(tmp_path / parent)
+        (repo / "src").mkdir()
+        (repo / "src/main.py").touch()
+    return tmp_path
+
+
+def test_terminal_expands_unquoted_leading_tilde_from_home(load_plugin, tilde_tree):
+    home = {"HOME": str(tilde_tree / "h")}
+    for command in ("cd ~/repo && rg Widget src", "cd ~ && cd repo && rg Widget src",
+                    "rg Widget ~/repo/src", "cd ~/repo; rg Widget src | head -5"):
+        assert _terminal(load_plugin, tilde_tree, command, environ=home) == (
+            "Widget", tilde_tree / "h/repo",
+        ), command
+
+
+@pytest.mark.parametrize("command", [
+    "cd '~/repo' && rg Widget src", 'cd "~/repo" && rg Widget src', "cd \\~/repo && rg Widget src",
+    "cd ~root/repo && rg Widget src", "cd ~+/repo && rg Widget src", "cd ~-/repo && rg Widget src",
+    'cd ~"/repo" && rg Widget src',
+])
+def test_terminal_keeps_quoted_and_user_tilde_unsupported(load_plugin, tilde_tree, command):
+    # Every wrong expansion of these lands on an existing indexed repo.
+    assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(tilde_tree / "h")}) is None
+
+
+@pytest.mark.parametrize("home", [{}, {"HOME": ""}, {"HOME": "relative"}, {"HOME": "/x\0y"}])
+def test_terminal_tilde_needs_an_absolute_home(load_plugin, tilde_tree, home, monkeypatch):
+    # The process HOME is a real repo too: only the injected environ may vouch for HOME.
+    monkeypatch.setenv("HOME", str(tilde_tree / "h"))
+    assert _terminal(load_plugin, tilde_tree, "cd ~/repo && rg Widget src", environ=home) is None
+
+
+def test_terminal_live_probe_tilde_chain_with_basic_alternation(load_plugin, tmp_path):
+    repo = _make_index(tmp_path, "shopee-v4")
+    (repo / "services").mkdir()
+    (repo / "services/chat.service.js").touch()
+    command = (
+        'cd ~/shopee-v4 && echo "=== mainSystem dipakai di mana? ===" && grep -rn "mainSystem" '
+        '--include=*.js . ; echo; echo "=== ChatService.poll dipanggil? ===" && grep -rn '
+        '"\\\\.poll(\\\\|startPolling\\\\|pollOrders\\\\|startOrderPolling" --include=*.js . ; echo; '
+        'echo "=== aiResponse refs di chat.service ===" && grep -n "aiResponse" services/chat.service.js'
+    )
+    assert _terminal(load_plugin, tmp_path, command, environ={"HOME": str(tmp_path)}) == (
+        "mainSystem", repo,
     )
