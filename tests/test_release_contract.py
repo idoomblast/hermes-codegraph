@@ -153,10 +153,16 @@ _TIER_WHEN = {
 def _rendered(rel):
     """What a CommonMark + GFM-table renderer shows for one document, block by block.
 
-    Yields ``(heading_path, kind, data)`` in document order. ``heading_path`` is the tuple of
-    enclosing heading titles below the document title. Kinds: ``table`` (``{"header": [...], "rows": [[...], ...]}``),
-    ``item`` (``(depth, first_line_text)`` for a list item), ``table`` also carries ``source``, ``para`` (paragraph text outside a
-    list item), ``code`` (fenced or indented code, literal text) and ``html`` (raw HTML).
+    Returns ``(heading_path, kind, data)`` in document order. ``heading_path`` is the tuple of
+    enclosing heading titles below the document title. Kinds:
+
+    - ``table``: ``{"header": [...], "rows": [[...], ...], "source": [raw lines]}``
+    - ``item``: ``(depth, first_line_text)`` for a list item
+    - ``para``: paragraph text outside a list item
+    - ``code``: fenced or indented code (literal text)
+    - ``html``: raw HTML
+    - ``quote``: a blockquote opening (its contents are also reported, unmarked)
+    - ``title``: a level-1 heading
     """
     text = (REPO_ROOT / rel).read_text(encoding="utf-8")
     tokens = MarkdownIt("commonmark").enable("table").parse(text)
@@ -165,6 +171,8 @@ def _rendered(rel):
         tok = tokens[i]
         if tok.type == "heading_open":
             level = int(tok.tag[1])
+            if level == 1:
+                blocks.append(((), "title", tokens[i + 1].content))
             # The document title (h1) is not part of a section path.
             path = [p for p in path if p[0] < level] + ([(level, tokens[i + 1].content)] if level > 1 else [])
         elif tok.type == "list_item_open":
@@ -179,6 +187,8 @@ def _rendered(rel):
             blocks.append((tuple(t for _, t in path), "para", tokens[i + 1].content))
         elif tok.type in ("fence", "code_block"):
             blocks.append((tuple(t for _, t in path), "code", tok.content))
+        elif tok.type == "blockquote_open":
+            blocks.append((tuple(t for _, t in path), "quote", None))
         elif tok.type == "html_block":
             blocks.append((tuple(t for _, t in path), "html", tok.content))
         elif tok.type == "inline" and any(child.type == "html_inline" for child in tok.children or ()):
@@ -221,9 +231,14 @@ _HINT_PATH = ("Passive first-touch hints (`_codegraph_hint`)", "Lazy cross-repo 
 _INDEXED_BULLET = "**Indexed cross-repo touch (`_codegraph_hint`):**"
 
 
-def test_usage_renders_no_raw_html():
-    # Raw HTML (a comment, a <details>) can hide or reshape what the release checks read.
-    assert [data for _, kind, data in _rendered("docs/USAGE.md") if kind == "html"] == []
+def test_docs_render_one_title_and_no_raw_html_or_blockquotes():
+    # Raw HTML (a comment, a <details>) can hide what the checks read, a blockquote can present
+    # quoted text as if it were the guide's own, and a second title restarts every section path.
+    # None of the four documents uses them, so they are refused outright.
+    for name in ("README.md", "docs/USAGE.md", "docs/DEVELOPMENT.md", "docs/DESIGN-CONTRACT.md"):
+        kinds = [kind for _, kind, _ in _rendered(name)]
+        assert kinds.count("title") == 1, f"{name} must render exactly one level-1 title"
+        assert "html" not in kinds and "quote" not in kinds, f"{name} renders raw HTML or a blockquote"
 
 
 def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
