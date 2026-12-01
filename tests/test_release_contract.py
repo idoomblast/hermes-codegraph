@@ -155,7 +155,7 @@ def _rendered(rel):
 
     Yields ``(heading_path, kind, data)`` in document order. ``heading_path`` is the tuple of
     enclosing heading titles below the document title. Kinds: ``table`` (``{"header": [...], "rows": [[...], ...]}``),
-    ``item`` (``(depth, first_line_text)`` for a list item), ``para`` (paragraph text outside a
+    ``item`` (``(depth, first_line_text)`` for a list item), ``table`` also carries ``source``, ``para`` (paragraph text outside a
     list item), ``code`` (fenced or indented code, literal text) and ``html`` (raw HTML).
     """
     text = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -184,7 +184,10 @@ def _rendered(rel):
         elif tok.type == "inline" and any(child.type == "html_inline" for child in tok.children or ()):
             blocks.append((tuple(t for _, t in path), "html", tok.content))
         elif tok.type == "table_open":
-            table, row, head = {"header": [], "rows": []}, None, False
+            # ``source`` keeps the table's own Markdown lines: a renderer silently drops cells
+            # beyond the header count, so the source is checked too.
+            source = text.splitlines()[tok.map[0]:tok.map[1]]
+            table, row, head = {"header": [], "rows": [], "source": source}, None, False
             while tokens[i].type != "table_close":
                 kind = tokens[i].type
                 if kind == "thead_open":
@@ -237,6 +240,14 @@ def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
     path, table = tier_tables[0]
     assert path == _TIERS_PATH, f"the tier table renders under {path}, not {_TIERS_PATH}"
     assert table["rows"] == expected, "the rendered tier table must be exactly one row per live tier"
+    # A renderer drops cells beyond the header count, so count the source cells as well: every
+    # source line of the table holds exactly three cells (escaped pipes are not separators).
+    for line in table["source"]:
+        body = line.strip()
+        body = body[1:] if body.startswith("|") else body
+        body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
+        cells = re.split(r"(?<!\\)\|", body)
+        assert len(cells) == 3, f"tier table line {line!r} must have exactly three cells"
     # No other rendered table row, paragraph or list item may present a tier.
     for path, kind, data in blocks:
         if kind == "table" and data is not table:
