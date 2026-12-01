@@ -84,7 +84,7 @@ Ask Hermes to use `codegraph`, or call the tool directly with JSON arguments:
 
 Only these fields are accepted: `mode`, `query`, `repo`, and `path`. Values must be non-empty strings without NUL bytes; unknown fields are rejected. `sync` and `status` do not accept `query`.
 
-The working directory is selected in this order: `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. A gateway keeps `TERMINAL_CWD` at its launch directory for the whole process, so the session-scoped cwd outranks it. Relative paths resolve from the selected directory; `~` is expanded. An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
+The working directory is selected in this order: `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. A gateway keeps `TERMINAL_CWD` at its launch directory for the whole process, so the session-scoped cwd outranks it. Relative paths resolve from the selected directory; `~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~`). An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
 
 ### Examples
 
@@ -143,7 +143,7 @@ Across repositories in the same session, eligible first-touch `read_file`, `sear
 
 When a `search_files` or qualifying terminal `grep`/`rg`/`ag`/`ack` call is a conservative symbol lookup (one identifier, or an alternation of identifiers such as `pollOrders|startPolling`) inside an indexed repository (including allowlisted wrappers and stdin-filter pipelines such as `| head`), the plugin inserts one advisory `_codegraph_nudge` string field into the result JSON while preserving any trailing `agents-md-injector` footer. The search still runs and returns its complete result; nothing is blocked.
 
-The nudge is limited to three annotations per session and repository (`_codegraph_hint` does not spend a symbol tier). A `codegraph` call resets the streak but does not replenish the lifetime cap. Other regex, multi-word, filename, config/text, unsupported redirects/pipes, and non-indexed symbol searches skip `_codegraph_nudge`; in a shell command, one non-symbol search leg skips the whole call.
+The nudge is limited to three annotations per session and repository (`_codegraph_hint` does not spend a symbol tier). A `codegraph` call resets the streak but does not replenish the lifetime cap. Other regex, multi-word, filename, config/text, unsupported redirects/pipes, and non-indexed symbol searches skip `_codegraph_nudge`; in a shell command, one non-symbol search leg skips the whole call. The classifier never expands `~` (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`; spell the path absolutely.
 
 See [docs/USAGE.md](docs/USAGE.md#search-nudge) for the exact grammar, passive hints, tiers, and skip classes.
 

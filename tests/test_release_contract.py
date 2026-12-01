@@ -141,27 +141,81 @@ def test_v020_contributing_allows_only_the_passive_native_read_hint():
     )
 
 
-def test_usage_quotes_the_live_advisory_wording(load_plugin):
+_TIER_WHEN = {
+    "T1": "First qualifying search after a reset",
+    "T2": "Second consecutive qualifying search",
+    "T3": "Third consecutive qualifying search",
+}
+
+
+def _usage_section(usage, heading):
+    """Body of one ``### heading`` section of docs/USAGE.md (up to the next heading)."""
+    marker = f"\n### {heading}\n"
+    assert usage.count(marker) == 1, f"docs/USAGE.md needs exactly one '### {heading}' section"
+    return re.split(r"\n#{1,6} ", usage.split(marker, 1)[1], maxsplit=1)[0]
+
+
+def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
     nudge = load_plugin("nudge")
     usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    lines = usage.splitlines()
+    section = _usage_section(usage, "Tiers, reset, and cap")
+    # Every table-shaped line in the section, whatever its spacing or cell count.
+    table = [line for line in section.splitlines() if line.lstrip().startswith("|")]
+    expected = ["| Tier | When | Text |", "| --- | --- | --- |"]
     for name in ("T1", "T2", "T3"):
         text = getattr(nudge, name)
         assert "|" not in text and "`" not in text
-        rows = [line for line in lines if line.startswith(f"| {name} |")]
-        assert len(rows) == 1, f"docs/USAGE.md needs exactly one {name} tier row"
-        cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
-        assert len(cells) == 3 and cells[0] == name, f"docs/USAGE.md {name} row is not a three-cell tier row"
-        assert cells[2] == f"`{text}`", f"docs/USAGE.md {name} row is stale"
-    # Each bullet quotes exactly one emitted string, and it is the live one.
-    quoted = re.compile(r'`("[^`]*")`')
+        expected.append(f"| {name} | {_TIER_WHEN[name]} | `{text}` |")
+    assert table == expected, "docs/USAGE.md tier table must be exactly one three-cell row per live tier"
+    # A tier name may not appear as a row anywhere else in the guide, in any spacing.
+    rows = [line for line in usage.splitlines() if re.match(r"\s*\|\s*T[1-9]\s*\|", line)]
+    assert rows == expected[2:], "docs/USAGE.md has a tier row outside the tier table"
+
+
+def test_usage_quotes_the_live_hint_at_its_emission_point(load_plugin):
+    nudge = load_plugin("nudge")
+    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
     heading, advisory = nudge._INDEXED_HINT.split("\n")
-    emits = next((i for i, line in enumerate(lines) if "Indexed cross-repo touch" in line), None)
-    assert emits is not None, "docs/USAGE.md has no indexed cross-repo touch bullet"
-    assert quoted.findall(lines[emits + 1]) == [f'"{heading}\\n{advisory}"'], \
-        "docs/USAGE.md indexed hint text is stale"
     suffix = nudge._READ_HINT[len(nudge._INDEXED_HINT):]
-    assert quoted.findall(lines[emits + 2]) == [f'"{suffix}"'], "docs/USAGE.md read hint suffix is stale"
+    emitted = f'`"{heading}\\n{advisory}"`'
+    read_suffix = f'`"{suffix}"`'
+    expected = [
+        "- **Indexed cross-repo touch (`_codegraph_hint`):**",
+        "  - On `read_file`, `search_files`, or a terminal search outside the session's startup root "
+        "(and unseen in `observed_startup`), the plugin emits " + emitted
+        + " (a heading line, then the advisory) once per `(session_id, canonical_repo)`.",
+        "  - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), "
+        "including inside an indexed startup root, the plugin emits the same indexed hint plus " + read_suffix
+        + " once per `(session_id, canonical_repo)`.",
+    ]
+    lines = usage.splitlines()
+    starts = [i for i, line in enumerate(lines) if line == expected[0]]
+    assert len(starts) == 1, "docs/USAGE.md needs exactly one indexed cross-repo touch bullet"
+    assert lines[starts[0]:starts[0] + 3] == expected, "docs/USAGE.md emission bullets are stale"
+    # Each live string is quoted exactly once in the guide: no stale primary with a live aside.
+    assert usage.count(emitted) == 1 and usage.count(read_suffix) == 1
+
+
+_TILDE_RULE = "never expands `~`"
+
+
+def test_docs_state_that_tilde_skips_the_call():
+    # The plugin never sees the terminal's HOME, so no document may promise a tilde expansion.
+    # (The `codegraph` tool's own `repo`/`path` arguments are a separate surface.)
+    for name in ("README.md", "docs/USAGE.md", "docs/DEVELOPMENT.md", "docs/DESIGN-CONTRACT.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert _TILDE_RULE in text, f"{name} must state that the classifier {_TILDE_RULE}"
+        norm = _normalize(text)
+        for stale in ("canonical-home", "canonical home", "call environment's home", "call-environment home",
+                      "~/ expansion"):
+            assert stale not in norm, f"{name} still documents tilde expansion ({stale!r})"
+
+
+def test_usage_puts_the_tilde_rule_under_skipped_calls():
+    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    section = usage.split("\n### Exclusions and skip classes\n", 1)[1].split("\n### ", 1)[0]
+    skipped, _, passive = section.partition("\n#### No symbol tier")
+    assert _TILDE_RULE in skipped and _TILDE_RULE not in passive
 
 
 def test_usage_exclusions_keep_passive_touches_out_of_the_skipped_class():

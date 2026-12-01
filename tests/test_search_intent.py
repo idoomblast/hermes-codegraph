@@ -877,9 +877,10 @@ def test_terminal_non_symbol_search_leg_is_still_validated(load_plugin, source_r
 
 @pytest.fixture
 def tilde_tree(tmp_path):
-    """HOME is ``h``; siblings catch a wrong expansion of ``~user``/``~+``/``~-``."""
+    """HOME is ``h``; siblings catch a wrong expansion of ``~user``/``~+``/``~-``, and literal
+    ``~`` directories (under the tree and under ``h``) catch a tilde read as a plain name."""
     (tmp_path / "h").mkdir()
-    for parent in ("h", "hroot", "h+", "h-", "relative"):
+    for parent in ("h", "hroot", "h+", "h-", "relative", "~", "h/~"):
         (tmp_path / parent).mkdir(exist_ok=True)
         repo = _make_index(tmp_path / parent)
         (repo / "src").mkdir()
@@ -887,45 +888,114 @@ def tilde_tree(tmp_path):
     return tmp_path
 
 
-def test_terminal_expands_unquoted_leading_tilde_from_home(load_plugin, tilde_tree):
-    home = {"HOME": str(tilde_tree / "h")}
-    for command in ("cd ~/repo && rg Widget src", "cd ~ && cd repo && rg Widget src",
-                    "rg Widget ~/repo/src", "cd ~/repo; rg Widget src | head -5"):
-        assert _terminal(load_plugin, tilde_tree, command, environ=home) == (
-            "Widget", tilde_tree / "h/repo",
-        ), command
+_UNQUOTED_TILDE_COMMANDS = (
+    "cd ~/repo && rg Widget src", "cd ~ && cd repo && rg Widget src",
+    "rg Widget ~/repo/src", "cd ~/repo; rg Widget src | head -5",
+    # Bash joins a line continuation before it reads the tilde prefix.
+    "cd ~\\\n/repo && rg Widget src", "rg Widget ~\\\n/repo/src",
+    "cd ~\\\n && cd repo && rg Widget src",
+)
+
+
+@pytest.mark.parametrize("command", _UNQUOTED_TILDE_COMMANDS)
+def test_terminal_unquoted_tilde_skips_the_call_whatever_home_is(load_plugin, tilde_tree, command, monkeypatch):
+    # Bash expands these from the terminal's own HOME, which the middleware is never given,
+    # so no HOME the classifier can see (call environment or process) may stand in for it.
+    h = tilde_tree / "h"
+    monkeypatch.setenv("HOME", str(h))
+    for environ in ({}, {"HOME": str(h)}):
+        assert _terminal(load_plugin, tilde_tree, command, environ=environ) is None, environ
+
+
+@pytest.mark.parametrize("command", [
+    "cd ~root/repo && rg Widget src", "cd ~+/repo && rg Widget src", "cd ~-/repo && rg Widget src",
+    'cd ~"/repo" && rg Widget src', "cd ~\\\nroot/repo && rg Widget src", "cd ~\\\n+/repo && rg Widget src",
+])
+def test_terminal_user_tilde_prefixes_skip_the_call(load_plugin, tilde_tree, command):
+    # Any reading of these, expanded or literal, lands on an existing indexed repo.
+    assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(tilde_tree / "h")}) is None
 
 
 @pytest.mark.parametrize("command", [
     "cd '~/repo' && rg Widget src", 'cd "~/repo" && rg Widget src', "cd \\~/repo && rg Widget src",
-    "cd ~root/repo && rg Widget src", "cd ~+/repo && rg Widget src", "cd ~-/repo && rg Widget src",
-    'cd ~"/repo" && rg Widget src',
 ])
-def test_terminal_keeps_quoted_and_user_tilde_unsupported(load_plugin, tilde_tree, command):
-    # Every wrong expansion of these lands on an existing indexed repo.
-    assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(tilde_tree / "h")}) is None
+def test_terminal_quoted_tilde_is_a_literal_directory_name(load_plugin, tilde_tree, command):
+    # Bash never expands a quoted or escaped `~`: it names the `~` directory under the cwd.
+    assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(tilde_tree / "h")}) == (
+        "Widget", tilde_tree / "~/repo",
+    )
 
 
-@pytest.mark.parametrize("home", [{}, {"HOME": ""}, {"HOME": "relative"}, {"HOME": "/x\0y"}])
-def test_terminal_tilde_needs_an_absolute_home(load_plugin, tilde_tree, home, monkeypatch):
-    # The process HOME is a real repo too: only the injected environ may vouch for HOME.
-    monkeypatch.setenv("HOME", str(tilde_tree / "h"))
-    assert _terminal(load_plugin, tilde_tree, "cd ~/repo && rg Widget src", environ=home) is None
+def test_terminal_tilde_skip_uses_the_production_inspector(load_plugin, tilde_tree, monkeypatch):
+    # The inspector the middleware calls, not just the classifier, must refuse the tilde.
+    h = tilde_tree / "h"
+    monkeypatch.setenv("HOME", str(h))
+    inspect = load_plugin("search_intent").inspect_terminal_call
+    for environ in ({}, {"HOME": str(h)}):
+        for command in ("cd ~/repo && rg Widget src", "rg Widget ~/repo/src", "cat ~/repo/src/main.py"):
+            assert inspect({"command": command}, environ=environ, getcwd=lambda: str(tilde_tree)) is None
 
 
-def test_terminal_live_probe_tilde_chain_with_basic_alternation(load_plugin, tmp_path):
+def test_terminal_tilde_skip_leaves_ordinary_calls_routed(load_plugin, tilde_tree):
+    # Only an unquoted `~` is refused: the same search through an absolute or relative path,
+    # and a quoted or escaped `~` (literal text to Bash) or one in a heredoc body, still route.
+    repo = tilde_tree / "h/repo"
+    home = {"HOME": str(tilde_tree / "h")}
+    for cwd, command in ((tilde_tree, f"cd {repo} && rg Widget src"), (tilde_tree, f"rg Widget {repo}/src"),
+                         (repo, "rg Widget src"), (repo, "echo 'see ~/notes' && rg Widget src"),
+                         (repo, 'echo "~/x" && rg Widget src'), (repo, "echo \\~/x && rg Widget src"),
+                         (repo, "cat <<'EOF'\n~/notes\nEOF\nrg Widget src")):
+        assert _terminal(load_plugin, cwd, command, environ=home) == ("Widget", repo), command
+
+
+@pytest.mark.parametrize("word", ["a~b", "a=~/x", "x:~/y", "PATH=a:~/bin", "a=~", "--include=~/y"])
+def test_terminal_any_unquoted_tilde_skips_the_call(load_plugin, tilde_tree, word):
+    # Bash also expands `~` after `=` and `:` in assignment-like words (`a=~/x`, `a=x:~/y`),
+    # so the classifier refuses every unquoted `~`, a superset of the positions Bash expands.
+    repo = tilde_tree / "h/repo"
+    assert _terminal(load_plugin, repo, f"echo {word} && rg Widget src", environ={"HOME": str(tilde_tree / "h")}) is None
+
+
+def test_terminal_live_probe_tilde_chain_is_skipped(load_plugin, tmp_path):
+    # The shape a probe prompt produced (`cd ~/<repo> && grep ...`) is skipped; the same
+    # chain with the absolute path the host reports as the result cwd still routes.
     repo = _make_index(tmp_path, "shopee-v4")
     (repo / "services").mkdir()
     (repo / "services/chat.service.js").touch()
-    command = (
-        'cd ~/shopee-v4 && echo "=== mainSystem dipakai di mana? ===" && grep -rn "mainSystem" '
+    chain = (
+        ' && echo "=== mainSystem dipakai di mana? ===" && grep -rn "mainSystem" '
         '--include=*.js . ; echo; echo "=== ChatService.poll dipanggil? ===" && grep -rn '
         '"\\\\.poll(\\\\|startPolling\\\\|pollOrders\\\\|startOrderPolling" --include=*.js . ; echo; '
         'echo "=== aiResponse refs di chat.service ===" && grep -n "aiResponse" services/chat.service.js'
     )
-    assert _terminal(load_plugin, tmp_path, command, environ={"HOME": str(tmp_path)}) == (
-        "mainSystem", repo,
-    )
+    environ = {"HOME": str(tmp_path)}
+    assert _terminal(load_plugin, tmp_path, "cd ~/shopee-v4" + chain, environ=environ) is None
+    assert _terminal(load_plugin, tmp_path, f"cd {repo}" + chain, environ=environ) == ("mainSystem", repo)
+
+
+@pytest.mark.parametrize("workdir", ["~/repo", "~", "~/", "~root/repo", "~+/repo"])
+def test_terminal_tilde_workdir_skips_the_call(load_plugin, tilde_tree, workdir, monkeypatch):
+    # The host expands a `~` workdir with its own subprocess HOME; the plugin cannot see it.
+    h = tilde_tree / "h"
+    monkeypatch.setenv("HOME", str(h))
+    for command in ("rg Widget src", "cd repo && rg Widget src", f"rg Widget {h}/repo/src"):
+        for environ in ({}, {"HOME": str(h)}):
+            assert _terminal(load_plugin, h, command, environ=environ, workdir=workdir) is None, command
+    assert _terminal(load_plugin, tilde_tree, "rg Widget src", workdir=str(h / "repo")) == ("Widget", h / "repo")
+
+
+@pytest.mark.parametrize("path", ["~/repo", "~/repo/src", "~", "~/"])
+def test_search_files_tilde_path_skips_the_call(load_plugin, tilde_tree, path, monkeypatch):
+    h = tilde_tree / "h"
+    monkeypatch.setenv("HOME", str(h))
+    module = load_plugin("search_intent")
+    args = {"pattern": "Widget", "path": path}
+    for environ in ({}, {"HOME": str(h)}):
+        assert _classify(load_plugin, "search_files", args, environ=environ, getcwd=lambda: str(h)) is None
+        assert module.inspect_search_files_call(args, environ=environ, getcwd=lambda: str(h),
+                                                check_target=lambda *a: None) is None
+    absolute = {"pattern": "Widget", "path": str(h / "repo/src")}
+    assert _classify(load_plugin, "search_files", absolute, getcwd=lambda: str(h)) == ("Widget", h / "repo")
 
 
 # ---------------------------------------------------------------------------
@@ -976,40 +1046,29 @@ def test_terminal_accepts_repeated_matching_grep_matchers(load_plugin, source_re
     assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
 
 
-def test_terminal_tilde_prefix_follows_line_continuations(load_plugin, tilde_tree):
-    home = {"HOME": str(tilde_tree / "h")}
-    for command in ("cd ~\\\n/repo && rg Widget src", "rg Widget ~\\\n/repo/src",
-                    "cd ~\\\n && cd repo && rg Widget src", "cd ~\\\n\\\n/repo && rg Widget src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ=home) == (
-            "Widget", tilde_tree / "h/repo",
-        ), command
-    # The continuation joins a user prefix, which Bash resolves elsewhere.
-    for command in ("cd ~\\\nroot/repo && rg Widget src", "cd ~\\\n+/repo && rg Widget src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ=home) is None, command
+@pytest.mark.parametrize("home", [
+    "{h}", "{h}/", "{h}//", "{h}/.", "{t}/hroot/../h", "{t}//h", "/{h}", "/", "", "relative", "/x\0y", None,
+])
+def test_terminal_tilde_skips_the_call_for_any_home_spelling(load_plugin, tilde_tree, home):
+    # No HOME spelling, canonical or not, makes the classifier expand a tilde word.
+    h = tilde_tree / "h"
+    environ = {} if home is None else {"HOME": home.format(h=h, t=tilde_tree)}
+    for command in ("cd ~/repo && rg Widget src", "rg Widget ~/repo/src", "cd ~ && cd repo && rg Widget src",
+                    f"cd ~{h}/repo && rg Widget src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ=environ) is None, (home, command)
 
 
-def test_terminal_tilde_needs_a_canonical_home(load_plugin, tilde_tree):
-    # Only an absolute, normalized HOME other than '/' expands, verbatim; a
-    # HOME Bash would spell differently from its normal form skips the call.
-    h, repo = tilde_tree / "h", tilde_tree / "h/repo"
-    commands = ("cd ~/repo && rg Widget src", "rg Widget ~/repo/src", "cd ~ && cd repo && rg Widget src")
-    for home in (f"{h}/", f"{h}//", f"{h}/.", f"{tilde_tree}/hroot/../h", f"{tilde_tree}//h", f"/{h}"):
-        for command in commands:
-            assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": home}) is None, (home, command)
-    relative = str(repo).lstrip("/")
-    for command in (f"cd ~{repo} && rg Widget src", f"rg Widget ~{repo}/src",
-                    f"cd ~ && cd {relative} && rg Widget src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) is None, command
-    # A HOME naming a file: bare `~` is that file, and `file/` names no file.
+def test_terminal_tilde_skips_the_call_when_home_names_a_file(load_plugin, tilde_tree):
+    repo = tilde_tree / "h/repo"
     source = repo / "src/main.py"
-    command = "grep Widget ~; grep Widget src/main.py"
-    assert _terminal(load_plugin, repo, command, environ={"HOME": str(source)}) == ("Widget", repo)
-    assert _terminal(load_plugin, repo, command, environ={"HOME": f"{source}/"}) is None
-    assert _terminal(load_plugin, repo, "grep Widget ~/; grep Widget src/main.py",
-                     environ={"HOME": str(source)}) is None
-    # A caller-written leading '//' stays a remote-style operand.
+    for command in ("grep Widget ~; grep Widget src/main.py", "grep Widget ~/; grep Widget src/main.py"):
+        assert _terminal(load_plugin, repo, command, environ={"HOME": str(source)}) is None, command
+
+
+def test_terminal_leading_double_slash_stays_a_remote_operand(load_plugin, tilde_tree):
+    repo = tilde_tree / "h/repo"
     for command in (f"cd /{repo} && rg Widget src", f"rg Widget /{repo}/src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(h)}) is None, command
+        assert _terminal(load_plugin, tilde_tree, command) is None, command
 
 
 @pytest.mark.parametrize(("pattern", "symbol"), [("Widget|API\\.JSON", "Widget"), ("API\\.JSON|Widget", "JSON")])

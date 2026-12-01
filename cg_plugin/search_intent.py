@@ -215,6 +215,8 @@ def _search_files_path(args):
         raw_path = "."
     if not isinstance(raw_path, str):
         return None
+    if raw_path.startswith("~"):
+        return None  # the host expands `~` with its own HOME; the plugin cannot see it
     if _path_has_config_component(raw_path):
         return None
     if _is_config_text_name(Path(raw_path).name) and raw_path not in (".", ".."):
@@ -367,10 +369,11 @@ def _skip_heredoc(text, pos, delimiter, strip_tabs, quoted):
     raise ValueError("unterminated heredoc")
 
 
-def _scan_segments(text, home=None):
+def _scan_segments(text):
     """Separate syntactic operators before quote removal loses that distinction.
 
-    An unquoted word-leading ``~`` or ``~/`` expands to ``home``, as Bash would.
+    Any unquoted ``~`` raises: Bash expands it from the terminal's own ``HOME``,
+    which a tool middleware is never given, so no tilde path can be resolved.
     """
     argv, word, pending, segments = [], [], [], []
     quote = ""
@@ -453,27 +456,10 @@ def _scan_segments(text, home=None):
             argv.clear()
             has_heredoc = False
         else:
-            if ch == "~" and awaiting is None and not started:
-                # Only a bare `~` or a `~/` prefix; `~user`, `~+`, `~-` and a
-                # quoted suffix select other directories. Bash joins line
-                # continuations before it reads the prefix.
-                peek = pos
-                while text.startswith("\\\n", peek):
-                    peek += 2
-                if peek < len(text) and text[peek] not in "/ \t\n;|&<>":
-                    raise ValueError("unsupported tilde prefix")
-                # Only a canonical HOME expands, verbatim: absolute, already
-                # normalized, not '/' and without a leading '//'. Any other
-                # spelling makes Bash name a path that normalizing would change
-                # (`h/` keeps `file/`, `//h` is a remote-style operand).
-                if not (isinstance(home, str) and os.path.isabs(home) and home != "/"
-                        and not home.startswith("//") and "\0" not in home
-                        and os.path.normpath(home) == home):
-                    raise ValueError("tilde without a canonical HOME")
-                started = True
-                word.extend(home)
-                continue
-            if ch in "()" or (awaiting is None and ch in "$`{}\r"):
+            # Bash expands an unquoted `~` at a word start and after `=` or `:`
+            # in assignment-like words, from the terminal's own HOME, which the
+            # middleware never sees. Refuse every unquoted `~`, a superset.
+            if ch in "()" or (awaiting is None and ch in "$`{}\r~"):
                 raise ValueError("unsupported shell syntax")
             if awaiting is None and ch in "*?[]":
                 if word[:10] != list("--include="):
@@ -998,9 +984,8 @@ def inspect_terminal_call(args, *, environ, getcwd, check_target=None) -> Option
         if (len(command) > _MAX_COMMAND_BYTES or len(command.encode("utf-8")) > _MAX_COMMAND_BYTES
                 or "\0" in command):
             return None
-        has_get = hasattr(environ, "get")
-        segments = _scan_segments(command, home=environ.get("HOME") if has_get else None)
-        cdpath = environ.get("CDPATH") if has_get else None
+        segments = _scan_segments(command)
+        cdpath = environ.get("CDPATH") if hasattr(environ, "get") else None
         chains = list(_and_or_lists(segments, cdpath))
         cwd = _terminal_workdir(args, environ, getcwd)
 
@@ -1031,6 +1016,9 @@ def _classify_terminal(args, *, environ, getcwd, indexed_repo):
 
 def _terminal_workdir(args, environ, getcwd):
     raw = args.get("workdir")
+    if isinstance(raw, str) and raw.startswith("~"):
+        # The host expands it with its subprocess HOME, which is not ours to guess.
+        raise ValueError("tilde workdir")
     override = os.path.expanduser(raw) if raw else "."
     if os.path.isabs(override):
         return _source_directory(override)

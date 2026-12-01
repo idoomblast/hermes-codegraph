@@ -856,13 +856,60 @@ def test_live_probe_search_shapes_reach_symbol_tiers(load_plugin, tmp_path):
 
     alternation = {"pattern": "startOrderPolling|pollOrders\\(", "path": str(repo), "file_glob": "*.py"}
     assert tier("search_files", alternation, _search_result()) == T1
+    # A tilde word is skipped and spends no tier; the absolute spelling routes.
     tilde_basic = {"command": "cd ~/repo && grep -rn 'Widget\\|Gadget' src | head -5"}
-    assert tier("terminal", tilde_basic, terminal_result) == T2
+    assert tier("terminal", tilde_basic, terminal_result) is None
+    absolute_basic = {"command": f"cd {repo} && grep -rn 'Widget\\|Gadget' src | head -5"}
+    assert tier("terminal", absolute_basic, terminal_result) == T2
     # A regex leg beside a symbol leg skips the call and spends no tier.
     regex_leg_first = {"command": "rg 'W.*get' src; rg -n 'Gadget|Widget' src"}
     assert tier("terminal", regex_leg_first, terminal_result) is None
     extended = {"command": "rg -n 'Gadget|Widget' src | head -20"}
     assert tier("terminal", extended, terminal_result) == T3
+
+
+# ---------------------------------------------------------------------------
+# tilde never borrows a HOME: production middleware, every environment shape
+# ---------------------------------------------------------------------------
+
+
+_NO_ENVIRON = object()
+
+
+@pytest.mark.parametrize("environ", [_NO_ENVIRON, None, {}, "canonical"])
+@pytest.mark.parametrize(("tool", "args"), [
+    ("terminal", {"command": "cd ~/repo && grep Widget src/main.py"}),
+    ("terminal", {"command": "rg Widget ~/repo/src"}),
+    ("terminal", {"command": "cat ~/repo/src/main.py"}),
+    ("terminal", {"command": "rg Widget src", "workdir": "~/repo"}),
+    ("search_files", {"pattern": "Widget", "path": "~/repo/src"}),
+])
+def test_tilde_call_is_unchanged_whatever_the_middleware_environment(load_plugin, tmp_path, monkeypatch,
+                                                                    environ, tool, args):
+    # The process HOME holds an indexed repo, so a process-HOME fallback would annotate, and a
+    # literal `~` directory holds another, so reading `~` as a plain name would annotate too.
+    home = tmp_path / "home"
+    _source_file(home / "repo")
+    _source_file(tmp_path / "~" / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    wrap = _production(load_plugin)
+    context = {"session_id": f"s-{tool}-{sorted(args.items())}", "cwd": str(tmp_path), "getcwd": lambda: str(tmp_path)}
+    if environ is not _NO_ENVIRON:
+        context["environ"] = {"HOME": str(home)} if environ == "canonical" else environ
+    result = '{"output":"src/main.py:1:class Widget: pass","exit_code":0}' if tool == "terminal" else _search_result()
+    assert _dispatch(wrap, tool, args, result, **context) is result
+
+
+def test_tilde_skip_does_not_hide_the_absolute_spelling(load_plugin, tmp_path, monkeypatch):
+    # Control: the same repository, spelled absolutely, still gets its tier through the same wrapper.
+    home = tmp_path / "home"
+    _source_file(home / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    wrap = _production(load_plugin)
+    result = '{"output":"src/main.py:1:class Widget: pass","exit_code":0}'
+    out = _dispatch(wrap, "terminal", {"command": f"cd {home}/repo && grep Widget src/main.py"}, result,
+                    session_id="abs", cwd=str(home / "repo"), getcwd=lambda: str(home / "repo"))
+    assert _tier_of(out) == T1
 
 
 # ---------------------------------------------------------------------------
