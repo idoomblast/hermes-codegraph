@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+from markdown_it import MarkdownIt
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -148,52 +150,130 @@ _TIER_WHEN = {
 }
 
 
-def _usage_section(usage, heading):
-    """Body of one ``### heading`` section of docs/USAGE.md (up to the next heading)."""
-    marker = f"\n### {heading}\n"
-    assert usage.count(marker) == 1, f"docs/USAGE.md needs exactly one '### {heading}' section"
-    return re.split(r"\n#{1,6} ", usage.split(marker, 1)[1], maxsplit=1)[0]
+def _rendered(rel):
+    """What a CommonMark + GFM-table renderer shows for one document, block by block.
+
+    Yields ``(heading_path, kind, data)`` in document order. ``heading_path`` is the tuple of
+    enclosing heading titles below the document title. Kinds: ``table`` (``{"header": [...], "rows": [[...], ...]}``),
+    ``item`` (``(depth, first_line_text)`` for a list item), ``para`` (paragraph text outside a
+    list item), ``code`` (fenced or indented code, literal text) and ``html`` (raw HTML).
+    """
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    tokens = MarkdownIt("commonmark").enable("table").parse(text)
+    path, blocks, depth, i = [], [], 0, 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.type == "heading_open":
+            level = int(tok.tag[1])
+            # The document title (h1) is not part of a section path.
+            path = [p for p in path if p[0] < level] + ([(level, tokens[i + 1].content)] if level > 1 else [])
+        elif tok.type == "list_item_open":
+            depth += 1
+            if tokens[i + 1].type == "paragraph_open":
+                blocks.append((tuple(t for _, t in path), "item", (depth, tokens[i + 2].content)))
+                i += 3
+                continue
+        elif tok.type == "list_item_close":
+            depth -= 1
+        elif tok.type == "paragraph_open" and depth == 0:
+            blocks.append((tuple(t for _, t in path), "para", tokens[i + 1].content))
+        elif tok.type in ("fence", "code_block"):
+            blocks.append((tuple(t for _, t in path), "code", tok.content))
+        elif tok.type == "html_block":
+            blocks.append((tuple(t for _, t in path), "html", tok.content))
+        elif tok.type == "inline" and any(child.type == "html_inline" for child in tok.children or ()):
+            blocks.append((tuple(t for _, t in path), "html", tok.content))
+        elif tok.type == "table_open":
+            table, row, head = {"header": [], "rows": []}, None, False
+            while tokens[i].type != "table_close":
+                kind = tokens[i].type
+                if kind == "thead_open":
+                    head = True
+                elif kind == "thead_close":
+                    head = False
+                elif kind == "tr_open":
+                    row = []
+                elif kind == "inline":
+                    row.append(tokens[i].content)
+                elif kind == "tr_close":
+                    if head:
+                        table["header"] = row
+                    else:
+                        table["rows"].append(row)
+                i += 1
+            blocks.append((tuple(t for _, t in path), "table", table))
+        i += 1
+    return blocks
+
+
+def _section_text(blocks, heading_path):
+    """Rendered prose (paragraphs and list items, never code) under one heading path."""
+    n = len(heading_path)
+    return "\n".join(data if kind == "para" else data[1] for path, kind, data in blocks
+                     if path[:n] == heading_path and kind in ("para", "item"))
+
+
+_TIERS_PATH = ("Search nudge", "Tiers, reset, and cap")
+_HINT_PATH = ("Passive first-touch hints (`_codegraph_hint`)", "Lazy cross-repo discovery vs unindexed Git status")
+_INDEXED_BULLET = "**Indexed cross-repo touch (`_codegraph_hint`):**"
+
+
+def test_usage_renders_no_raw_html():
+    # Raw HTML (a comment, a <details>) can hide or reshape what the release checks read.
+    assert [data for _, kind, data in _rendered("docs/USAGE.md") if kind == "html"] == []
 
 
 def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
     nudge = load_plugin("nudge")
-    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    section = _usage_section(usage, "Tiers, reset, and cap")
-    # Every table-shaped line in the section, whatever its spacing or cell count.
-    table = [line for line in section.splitlines() if line.lstrip().startswith("|")]
-    expected = ["| Tier | When | Text |", "| --- | --- | --- |"]
+    blocks = _rendered("docs/USAGE.md")
+    expected = []
     for name in ("T1", "T2", "T3"):
         text = getattr(nudge, name)
         assert "|" not in text and "`" not in text
-        expected.append(f"| {name} | {_TIER_WHEN[name]} | `{text}` |")
-    assert table == expected, "docs/USAGE.md tier table must be exactly one three-cell row per live tier"
-    # A tier name may not appear as a row anywhere else in the guide, in any spacing.
-    rows = [line for line in usage.splitlines() if re.match(r"\s*\|\s*T[1-9]\s*\|", line)]
-    assert rows == expected[2:], "docs/USAGE.md has a tier row outside the tier table"
+        expected.append([name, _TIER_WHEN[name], f"`{text}`"])
+    tier_tables = [(path, data) for path, kind, data in blocks
+                   if kind == "table" and data["header"] == ["Tier", "When", "Text"]]
+    assert len(tier_tables) == 1, "docs/USAGE.md must render exactly one tier table"
+    path, table = tier_tables[0]
+    assert path == _TIERS_PATH, f"the tier table renders under {path}, not {_TIERS_PATH}"
+    assert table["rows"] == expected, "the rendered tier table must be exactly one row per live tier"
+    # No other rendered table row, paragraph or list item may present a tier.
+    for path, kind, data in blocks:
+        if kind == "table" and data is not table:
+            assert not any(re.fullmatch(r"T[1-9]", row[0].strip()) for row in data["rows"] if row), path
+        elif kind in ("para", "item"):
+            text = data if kind == "para" else data[1]
+            assert not re.search(r"(?m)^\|?\s*T[1-9]\s*\|", text), f"a tier row renders as text under {path}"
 
 
 def test_usage_quotes_the_live_hint_at_its_emission_point(load_plugin):
     nudge = load_plugin("nudge")
-    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    blocks = _rendered("docs/USAGE.md")
     heading, advisory = nudge._INDEXED_HINT.split("\n")
-    suffix = nudge._READ_HINT[len(nudge._INDEXED_HINT):]
     emitted = f'`"{heading}\\n{advisory}"`'
-    read_suffix = f'`"{suffix}"`'
-    expected = [
-        "- **Indexed cross-repo touch (`_codegraph_hint`):**",
-        "  - On `read_file`, `search_files`, or a terminal search outside the session's startup root "
+    items = [(i, path) for i, (path, kind, data) in enumerate(blocks)
+             if kind == "item" and data == (1, _INDEXED_BULLET)]
+    assert len(items) == 1, "docs/USAGE.md must render exactly one indexed cross-repo touch bullet"
+    index, path = items[0]
+    assert path == _HINT_PATH, f"the indexed hint bullet renders under {path}, not {_HINT_PATH}"
+    children = [data[1] for _, kind, data in blocks[index + 1:index + 3] if kind == "item" and data[0] == 2]
+    assert len(children) == 2, "the indexed hint bullet needs its two emission sub-bullets"
+    assert children[0] == (
+        "On `read_file`, `search_files`, or a terminal search outside the session's startup root "
         "(and unseen in `observed_startup`), the plugin emits " + emitted
-        + " (a heading line, then the advisory) once per `(session_id, canonical_repo)`.",
-        "  - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), "
-        "including inside an indexed startup root, the plugin emits the same indexed hint plus " + read_suffix
-        + " once per `(session_id, canonical_repo)`.",
-    ]
-    lines = usage.splitlines()
-    starts = [i for i, line in enumerate(lines) if line == expected[0]]
-    assert len(starts) == 1, "docs/USAGE.md needs exactly one indexed cross-repo touch bullet"
-    assert lines[starts[0]:starts[0] + 3] == expected, "docs/USAGE.md emission bullets are stale"
-    # Each live string is quoted exactly once in the guide: no stale primary with a live aside.
-    assert usage.count(emitted) == 1 and usage.count(read_suffix) == 1
+        + " (a heading line, then the advisory) once per `(session_id, canonical_repo)`."
+    ), "docs/USAGE.md indexed hint emission bullet is stale"
+    read_prefix = ("On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), "
+                   "including inside an indexed startup root, the plugin emits the same indexed hint plus `\"")
+    read_tail = "\"` once per `(session_id, canonical_repo)`."
+    assert children[1].startswith(read_prefix) and children[1].endswith(read_tail), \
+        "docs/USAGE.md shell-read emission bullet is stale"
+    documented_suffix = children[1][len(read_prefix):-len(read_tail)]
+    assert nudge._READ_HINT == nudge._INDEXED_HINT + documented_suffix, \
+        "the live shell-read hint must be the documented indexed hint plus the documented suffix"
+    # Each live string is shown exactly once: no stale primary beside a live aside, no fenced copy.
+    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    assert usage.count(emitted) == 1 and usage.count(f'`"{documented_suffix}"`') == 1
 
 
 _TILDE_RULE = "never expands `~`"
@@ -204,7 +284,8 @@ _TILDE_SKIP = "a `~` word skips the call"
 _TILDE_SENTENCES = {
     "README.md": [
         "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~` in the commands and arguments it reads).",
-        "The classifier never expands `~` in a command or tool argument (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`;"
+        "The classifier never expands `~` in a command or tool argument (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`;",
+        "`TERMINAL_CWD` is not a tool argument: on the local backend the host expands its `~` in the gateway process, so the classifier anchors relative paths there too."
     ],
     "docs/USAGE.md": [
         "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier never expands `~` in the commands and arguments it reads;",
@@ -224,7 +305,8 @@ _TILDE_SENTENCES = {
         "Rejects `()`, `$`, `` ` ``, `{}`, `\\r`, `~`, unquoted `*?[]` outside `--include=`, numeric input FDs (`0<`), and unsupported redirections (`<`, `>`)."
     ],
     "docs/DESIGN-CONTRACT.md": [
-        "It never expands `~` in a command or tool argument, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`)."
+        "It never expands `~` in a command or tool argument, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`);",
+        "a `~` in `TERMINAL_CWD`, which is not a tool argument, expands from the process `HOME` as the host expands it on the local backend."
     ]
 }
 
@@ -241,22 +323,35 @@ def _tilde_sentences(text):
     return sentences
 
 
+_CLASSIFIER_SECTIONS = {
+    # The section of each document that describes the search classifier (rendered prose only).
+    "README.md": ("Search nudge",),
+    "docs/USAGE.md": ("Search nudge", "Accepted grammar"),
+    "docs/DEVELOPMENT.md": ("Static shell inspection and path resolution",),
+}
+
+
+def _classifier_section(name):
+    blocks = _rendered(name)
+    if name == "docs/DESIGN-CONTRACT.md":
+        items = [data[1] for path, kind, data in blocks if kind == "item"
+                 and path == ("Tests",) and data[1].startswith("Static shell inspection ")]
+        assert len(items) == 1, "docs/DESIGN-CONTRACT.md lost its static shell inspection test item"
+        return items[0]
+    section = _section_text(blocks, _CLASSIFIER_SECTIONS[name])
+    assert section, f"{name} lost its {_CLASSIFIER_SECTIONS[name][-1]!r} section"
+    return section
+
+
 def test_docs_state_that_tilde_skips_the_call():
     # The plugin never sees the terminal's HOME, so no document may promise a tilde expansion.
     # (The `codegraph` tool's own `repo`/`path` arguments are a separate surface, so the rule
-    # is checked in the section describing the search classifier, not anywhere in the file.)
-    sections = {
-        "README.md": ("\n## Search nudge\n", "\n## "),
-        "docs/USAGE.md": ("\n### Accepted grammar\n", "\n### "),
-        "docs/DEVELOPMENT.md": ("\n## Static shell inspection and path resolution\n", "\n## "),
-        "docs/DESIGN-CONTRACT.md": ("\n5. Static shell inspection ", "\n6. "),
-    }
-    for name, (start, end) in sections.items():
+    # is checked in the rendered section describing the search classifier, never in code.)
+    for name in ("README.md", "docs/USAGE.md", "docs/DEVELOPMENT.md", "docs/DESIGN-CONTRACT.md"):
+        section = _classifier_section(name)
+        for phrase in (_TILDE_RULE, _TILDE_SKIP, "`TERMINAL_CWD`"):
+            assert phrase in section, f"{name} must state {phrase!r} where it describes the classifier"
         text = (REPO_ROOT / name).read_text(encoding="utf-8")
-        assert text.count(start) == 1, f"{name} lost its {start.strip()!r} section"
-        section = text.split(start, 1)[1].split(end, 1)[0]
-        assert _TILDE_RULE in section and _TILDE_SKIP in section, \
-            f"{name} must state in {start.strip()!r} that the classifier {_TILDE_RULE} and that {_TILDE_SKIP}"
         assert _tilde_sentences(text) == _TILDE_SENTENCES[name], f"{name}: a sentence about `~` changed"
         norm = _normalize(text)
         for stale in ("canonical-home", "canonical home", "call environment's home", "call-environment home",
@@ -264,23 +359,35 @@ def test_docs_state_that_tilde_skips_the_call():
             assert stale not in norm, f"{name} still documents tilde expansion ({stale!r})"
 
 
+_EXCLUSIONS = ("Search nudge", "Exclusions and skip classes")
+
+
+def _exclusion_items(blocks, subsection):
+    return [data[1] for path, kind, data in blocks if kind == "item" and path == _EXCLUSIONS + (subsection,)]
+
+
 def test_usage_puts_the_tilde_rule_under_skipped_calls():
-    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    section = usage.split("\n### Exclusions and skip classes\n", 1)[1].split("\n### ", 1)[0]
-    skipped, _, passive = section.partition("\n#### No symbol tier")
-    assert _TILDE_RULE in skipped and _TILDE_RULE not in passive
+    blocks = _rendered("docs/USAGE.md")
+    skipped, passive = _exclusion_items(blocks, "Skipped calls"), _exclusion_items(blocks, "No symbol tier")
+    assert any(_TILDE_RULE in item for item in skipped), "the tilde rule must be a Skipped calls item"
+    assert not any(_TILDE_RULE in item for item in passive)
+    # Nothing under the exclusions heading but outside its two subsections may carry the rule.
+    loose = [data for path, kind, data in blocks if path == _EXCLUSIONS and kind in ("para", "item")]
+    assert not any(_TILDE_RULE in (data if isinstance(data, str) else data[1]) for data in loose)
 
 
 def test_usage_exclusions_keep_passive_touches_out_of_the_skipped_class():
-    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    section = usage.split("\n### Exclusions and skip classes\n", 1)[1].split("\n### ", 1)[0]
-    skipped, _, passive = section.partition("\n#### No symbol tier")
-    assert "\n#### Skipped calls" in skipped and passive, \
-        "docs/USAGE.md must separate skipped calls from passive touches"
-    assert "No `_codegraph_nudge` or `_codegraph_hint` is added" in skipped
-    for touch in ('`target="files"`', "`files_only`", "`count`", "text pattern", "Unindexed Git"):
-        assert touch not in skipped, f"{touch} is a passive touch, not a skipped call"
-        assert touch in passive, f"{touch} is missing from the no-symbol-tier class"
+    blocks = _rendered("docs/USAGE.md")
+    skipped, passive = _exclusion_items(blocks, "Skipped calls"), _exclusion_items(blocks, "No symbol tier")
+    assert skipped and passive, "docs/USAGE.md must separate skipped calls from passive touches"
+    intro = _section_text(blocks, _EXCLUSIONS + ("Skipped calls",))
+    assert "No `_codegraph_nudge` or `_codegraph_hint` is added" in intro
+    for touch in ('`target="files"`', "`files_only`", "`count`", "text pattern", "Unindexed Git",
+                  "Static terminal reads"):
+        assert not any(touch in item for item in skipped), f"{touch} is a passive touch, not a skipped call"
+        assert any(touch in item for item in passive), f"{touch} is missing from the no-symbol-tier class"
+    loose = [data for path, kind, data in blocks if path == _EXCLUSIONS and kind == "item"]
+    assert loose == [], "every exclusion must sit under Skipped calls or No symbol tier"
 
 
 def test_development_routing_paragraph_allows_identifier_alternations():

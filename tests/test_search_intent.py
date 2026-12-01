@@ -938,15 +938,16 @@ def test_terminal_tilde_skip_uses_the_production_inspector(load_plugin, tilde_tr
 
 def test_terminal_tilde_skip_leaves_ordinary_calls_routed(load_plugin, tilde_tree):
     # Only an unquoted `~` in a word is refused: the same search through an absolute or relative
-    # path, and a quoted or escaped `~` or one in a `#` comment or heredoc body (Bash never expands
-    # those), still route.
+    # path, and a quoted or escaped `~` or one in a `#` comment, a heredoc delimiter or a heredoc
+    # body (Bash never expands those), still route.
     repo = tilde_tree / "h/repo"
     home = {"HOME": str(tilde_tree / "h")}
     for cwd, command in ((tilde_tree, f"cd {repo} && rg Widget src"), (tilde_tree, f"rg Widget {repo}/src"),
                          (repo, "rg Widget src"), (repo, "echo 'see ~/notes' && rg Widget src"),
                          (repo, 'echo "~/x" && rg Widget src'), (repo, "echo \\~/x && rg Widget src"),
                          (repo, "cat <<'EOF'\n~/notes\nEOF\nrg Widget src"),
-                         (repo, "cat <<EOF\n~/notes\nEOF\nrg Widget src"), (repo, "rg Widget src # see ~/notes")):
+                         (repo, "cat <<EOF\n~/notes\nEOF\nrg Widget src"), (repo, "rg Widget src # see ~/notes"),
+                         (repo, "cat <<~EOF\n~/notes\n~EOF\nrg Widget src")):
         assert _terminal(load_plugin, cwd, command, environ=home) == ("Widget", repo), command
 
 

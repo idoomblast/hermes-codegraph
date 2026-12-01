@@ -8,10 +8,10 @@ cd codegraph
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "pytest>=8,<10" "ruff>=0.6,<1"
+python -m pip install "pytest>=8,<10" "ruff>=0.6,<1" "markdown-it-py>=3,<5"
 ```
 
-The test suite fakes the `codegraph` CLI; the real binary is not required for unit tests.
+The test suite fakes the `codegraph` CLI; the real binary is not required for unit tests. `markdown-it-py` is a test-only dependency: the release checks read the docs as a CommonMark renderer does. The plugin itself has no runtime dependencies.
 
 ## Checks
 

@@ -119,7 +119,7 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
 
 ## Testing
 
-The suite uses `pytest` with `--import-mode=importlib` and no external services or network calls. The CLI is stubbed in tests; the suite does not require the real `codegraph` binary. Tests and plugin code stay Python 3.9+ compatible (no PyYAML, no `tomllib`, no runtime `X | Y` type unions).
+The suite uses `pytest` with `--import-mode=importlib` and no external services or network calls. The release checks parse the docs with the test-only `markdown-it-py` (CommonMark plus GFM tables), so they assert what a reader sees rendered, not raw lines. The CLI is stubbed in tests; the suite does not require the real `codegraph` binary. Tests and plugin code stay Python 3.9+ compatible (no PyYAML, no `tomllib`, no runtime `X | Y` type unions).
 
 Cache-free writable worker verification commands:
 
