@@ -170,7 +170,8 @@ def _pattern_symbol(pattern, dialect):
     ``dialect`` is ``basic`` (grep), ``extended`` (egrep, grep -E, rg, ag, ack,
     search_files) or ``fixed`` (-F, fgrep: a plain identifier only). A config
     word in any looked-up name raises ValueError: that search is after
-    configuration, not code.
+    configuration, not code. Filename clues are not applied here: an escaped
+    dot is member qualification, judged name by name.
     """
     if dialect == "fixed":
         names = [[pattern]] if _SYMBOL.fullmatch(pattern) else []
@@ -185,16 +186,26 @@ def _pattern_symbol(pattern, dialect):
     return names[0][-1]
 
 
-def _search_files_symbol(args):
+def _search_files_parse(args):
+    """Classify a ``search_files`` content regex once, for every caller.
+
+    Returns the routed symbol or None for a text search, and raises
+    ValueError when a looked-up name is a config word.
+    """
     pattern = args.get("pattern")
-    if (isinstance(pattern, str)
-            and args.get("target", "content") == "content"
-            and args.get("output_mode", "content") in ("content", None)):
-        try:
-            return _pattern_symbol(pattern, "extended")
-        except ValueError:
-            return None
+    if isinstance(pattern, str) and args.get("target", "content") == "content":
+        return _pattern_symbol(pattern, "extended")
     return None
+
+
+def _routes_symbol(args):
+    return args.get("output_mode", "content") in ("content", None)
+
+
+def _search_files_symbol(args):
+    """The routed symbol, or None; ValueError for a config veto."""
+    symbol = _search_files_parse(args)
+    return symbol if _routes_symbol(args) else None
 
 
 def _search_files_path(args):
@@ -223,7 +234,10 @@ def _classify_search_files(args, *, environ, getcwd, indexed_repo):
     """Return a SearchIntent for a conservative search_files symbol lookup."""
     if not isinstance(args, Mapping):
         return None
-    symbol = _search_files_symbol(args)
+    try:
+        symbol = _search_files_symbol(args)
+    except ValueError:
+        return None  # a config word vetoes the call
     raw_path = _search_files_path(args)
     if symbol is None or raw_path is None:
         return None
@@ -243,10 +257,17 @@ def inspect_search_files_call(args, *, environ, getcwd, check_target):
     pattern = args.get("pattern")
     target = args.get("target", "content")
     if (not isinstance(pattern, str) or not pattern.strip() or "\0" in pattern
-            or pattern.strip().lower() in _CONFIG_WORDS
-            or _is_config_text_name(pattern.strip())
             or target not in ("content", "files")
             or args.get("output_mode") not in (None, "content", "files_only", "count")):
+        return None
+    try:
+        symbol = _search_files_parse(args)
+    except ValueError:
+        return None  # a config word vetoes the call, as on the terminal path
+    # A parsed identifier alternation was checked name by name in every mode;
+    # only a text pattern keeps the whole-pattern config and filename checks.
+    if symbol is None and (pattern.strip().lower() in _CONFIG_WORDS
+                           or _is_config_text_name(pattern.strip())):
         return None
     if target == "files" and (not _is_simple_filename_glob(pattern)
                               or _path_has_config_component(pattern)):
@@ -258,7 +279,7 @@ def inspect_search_files_call(args, *, environ, getcwd, check_target):
                               or _path_has_config_component(file_glob))):
         return None
     anchor = _resolve_anchor(raw_path, environ, getcwd, check_target=check_target)
-    return anchor, _search_files_symbol(args)
+    return anchor, symbol if _routes_symbol(args) else None
 
 
 def _resolve_anchor(path_text, environ, getcwd, *, check_target=None) -> Optional[Path]:
@@ -434,13 +455,22 @@ def _scan_segments(text, home=None):
         else:
             if ch == "~" and awaiting is None and not started:
                 # Only a bare `~` or a `~/` prefix; `~user`, `~+`, `~-` and a
-                # quoted suffix select other directories.
-                if pos < len(text) and text[pos] not in "/ \t\n;|&<>":
+                # quoted suffix select other directories. Bash joins line
+                # continuations before it reads the prefix.
+                peek = pos
+                while text.startswith("\\\n", peek):
+                    peek += 2
+                if peek < len(text) and text[peek] not in "/ \t\n;|&<>":
                     raise ValueError("unsupported tilde prefix")
                 if not (isinstance(home, str) and os.path.isabs(home) and "\0" not in home):
                     raise ValueError("tilde without an absolute HOME")
+                # Drop HOME's trailing separators so `~/x` with HOME=/ spells
+                # `/x`, never a remote-style `//x`.
+                expansion = home.rstrip("/")
+                if peek == len(text) or text[peek] != "/":
+                    expansion = expansion or "/"
                 started = True
-                word.extend(home)
+                word.extend(expansion)
                 continue
             if ch in "()" or (awaiting is None and ch in "$`{}\r"):
                 raise ValueError("unsupported shell syntax")
@@ -703,6 +733,14 @@ def _search_operands(program, body):
         raise ValueError("no literal search pattern")
     if not operands and program in _GREP_FAMILY and not flags & _RECURSIVE:
         raise ValueError("implicit stdin")
+    # GNU grep exits 2 on two matchers (-E with -F, egrep -F, fgrep -E).
+    matchers = {program} & {"egrep", "fgrep"}
+    if flags & _EXTENDED:
+        matchers.add("egrep")
+    if flags & _FIXED:
+        matchers.add("fgrep")
+    if program in _GREP_FAMILY and len(matchers) > 1:
+        raise ValueError("conflicting matchers")
     if program == "fgrep" or flags & _FIXED:
         dialect = "fixed"
     elif program == "grep" and not flags & _EXTENDED:
@@ -866,14 +904,10 @@ def _validate_pipeline(pipeline, cdpath):
     if first.heredoc:
         raise ValueError("unsupported heredoc recipient")
     if program in _SEARCH_OPTIONS:
-        kind = "search"
         symbol, operands = _search_operands(program, body)
-        if symbol is None:
-            # A text search is vetted like any search but routes nothing, so it
-            # no longer discards the symbol searches beside it in a chain.
-            for operand in operands:
-                _check_target_operand(operand)
-            return _Pipeline("neutral", None, [], directories, replaces_shell)
+        # A text search routes no symbol, so it no longer discards the symbol
+        # searches beside it, but its targets are checked like any others.
+        kind = "search" if symbol is not None else "text"
     elif program in _READER_OPTIONS and program != "wc":
         kind, symbol = "read", None
         operands = _reader_operands(program, body)
@@ -968,11 +1002,14 @@ def inspect_terminal_call(args, *, environ, getcwd, check_target=None) -> Option
 
         anchors = []
         symbol = None
+        routes = False
         for candidate in _scan_candidates(chains, cwd, check_target):
+            # Text-search targets join the scope check but route nothing.
             anchors.extend(candidate.anchors)
+            routes |= candidate.kind != "text"
             if symbol is None:
                 symbol = candidate.symbol
-        if anchors:
+        if anchors and routes:
             return TerminalInspection("read" if symbol is None else "search", symbol, tuple(anchors))
     except (ValueError, IndexError, TypeError, OSError, RuntimeError):
         return None

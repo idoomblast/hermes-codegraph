@@ -840,16 +840,18 @@ def test_terminal_non_symbol_search_leg_no_longer_vetoes_the_chain(load_plugin, 
 
 
 @pytest.mark.parametrize("command", ["rg 'Widget.*' src", "grep -rn 'params.type\\|type,' src"])
-def test_terminal_non_symbol_search_leg_adds_no_anchor(load_plugin, source_repo, command):
+def test_terminal_text_search_leg_routes_nothing_but_joins_the_scope_check(load_plugin, source_repo, command):
     assert _inspect(load_plugin, source_repo, command) is None
     assert _inspect(load_plugin, source_repo, f"cat src/main.py; {command}") == (
-        "read", None, (source_repo / "src/main.py",),
+        "read", None, (source_repo / "src/main.py", source_repo / "src"),
     )
 
 
 @pytest.mark.parametrize("leg", [
     "rg 'a.b' config/app.py", "rg 'a.b' host:remote", "rg ENV src", "rg 'Widget|config' src",
     "rg '\\benv\\b' src", "grep 'a.b'", "rg --files src", "rg -l 'a.b' src", "rg 'a.b' src > out",
+    # Unreachable, so only the static target check can reject it.
+    "cd . || rg 'a.b' config/app.py",
 ])
 def test_terminal_non_symbol_search_leg_is_still_validated(load_plugin, source_repo, leg):
     assert _terminal(load_plugin, source_repo, f"{leg}; rg Widget src") is None
@@ -907,3 +909,126 @@ def test_terminal_live_probe_tilde_chain_with_basic_alternation(load_plugin, tmp
     assert _terminal(load_plugin, tmp_path, command, environ={"HOME": str(tmp_path)}) == (
         "mainSystem", repo,
     )
+
+
+# ---------------------------------------------------------------------------
+# gate round 1 remediation: text-leg targets, matcher conflicts, tilde edges
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def linked_repo(source_repo):
+    """A config alias, a cross-repo symlink and a missing name beside ``src``."""
+    other = _make_index(source_repo.parent, "other")
+    (other / "src").mkdir()
+    (other / "src/main.py").touch()
+    (source_repo / "config").mkdir()
+    (source_repo / "config/main.py").touch()
+    (source_repo / "alias.py").symlink_to(source_repo / "config/main.py")
+    (source_repo / "escape.py").symlink_to(other / "src/main.py")
+    return source_repo
+
+
+@pytest.mark.parametrize("target", ["alias.py", "escape.py", "missing.py"])
+@pytest.mark.parametrize("pattern", ["'a.b'", "-e Widget -e Other"])
+def test_terminal_text_search_leg_targets_are_resolved_and_checked(load_plugin, linked_repo, target, pattern):
+    leg = f"rg {pattern} {target}"
+    assert _terminal(load_plugin, linked_repo, f"{leg}; rg Widget src") is None
+    assert _terminal(load_plugin, linked_repo, f"rg Widget src; {leg}") is None
+
+
+def test_terminal_text_search_leg_resolves_only_reachable_targets(load_plugin, linked_repo):
+    assert _terminal(load_plugin, linked_repo, "rg 'a.b' src/main.py; rg Widget src") == ("Widget", linked_repo)
+    command = "cd repo || rg 'a.b' missing.py; rg Widget src"
+    assert _terminal(load_plugin, linked_repo.parent, command) == ("Widget", linked_repo)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -EF Widget src", "grep -FE Widget src", "grep -rnE -F Widget src",
+    "grep --extended-regexp --fixed-strings Widget src", "grep --fixed-strings -E Widget src",
+    "egrep -F Widget src", "egrep --fixed-strings Widget src",
+    "fgrep -E Widget src", "fgrep --extended-regexp Widget src",
+    "grep -EF Widget src; rg Other src", "rg Other src; grep -FE Widget src",
+])
+def test_terminal_rejects_conflicting_grep_matchers(load_plugin, source_repo, command):
+    # GNU grep exits 2 ("conflicting matchers specified") for each of these.
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+@pytest.mark.parametrize("command", [
+    "grep -EE Widget src", "grep -FF Widget src", "grep -E --extended-regexp Widget src",
+    "egrep -E Widget src", "fgrep -F Widget src", "fgrep --fixed-strings Widget src",
+])
+def test_terminal_accepts_repeated_matching_grep_matchers(load_plugin, source_repo, command):
+    assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo)
+
+
+def test_terminal_tilde_prefix_follows_line_continuations(load_plugin, tilde_tree):
+    home = {"HOME": str(tilde_tree / "h")}
+    for command in ("cd ~\\\n/repo && rg Widget src", "rg Widget ~\\\n/repo/src",
+                    "cd ~\\\n && cd repo && rg Widget src", "cd ~\\\n\\\n/repo && rg Widget src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ=home) == (
+            "Widget", tilde_tree / "h/repo",
+        ), command
+    # The continuation joins a user prefix, which Bash resolves elsewhere.
+    for command in ("cd ~\\\nroot/repo && rg Widget src", "cd ~\\\n+/repo && rg Widget src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ=home) is None, command
+
+
+def test_terminal_tilde_from_root_or_slash_terminated_home(load_plugin, tilde_tree):
+    repo = tilde_tree / "h/repo"
+    for command in (f"cd ~{repo} && rg Widget src", f"rg Widget ~{repo}/src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) == ("Widget", repo), command
+    assert _terminal(load_plugin, tilde_tree, "cd ~/repo && rg Widget src",
+                     environ={"HOME": str(tilde_tree / "h") + "/"}) == ("Widget", repo)
+    # A bare tilde from root HOME is '/' itself, not an empty word.
+    relative = str(repo).lstrip("/")
+    assert _terminal(load_plugin, tilde_tree, f"cd ~ && cd {relative} && rg Widget src",
+                     environ={"HOME": "/"}) == ("Widget", repo)
+    # A caller-written leading '//' stays a remote-style operand.
+    for command in (f"cd /{repo} && rg Widget src", f"rg Widget /{repo}/src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) is None, command
+
+
+@pytest.mark.parametrize(("pattern", "symbol"), [("Widget|API\\.JSON", "Widget"), ("API\\.JSON|Widget", "JSON")])
+def test_search_files_identifier_alternation_is_not_a_filename(load_plugin, tmp_path, pattern, symbol):
+    repo = _make_index(tmp_path)
+    intent = _classify(load_plugin, "search_files", {"pattern": pattern, "path": str(repo)},
+                       environ={}, getcwd=lambda: str(tmp_path))
+    assert intent == (symbol, repo)
+
+
+def test_search_files_escaped_dotted_filename_is_a_member_name_but_plain_one_is_text(load_plugin, tmp_path):
+    # An escaped dot is member qualification (C1); the plain spelling is a regex.
+    repo = _make_index(tmp_path)
+    module = load_plugin("search_intent")
+
+    def both(pattern):
+        args = {"pattern": pattern, "path": str(repo)}
+        intent = _classify(load_plugin, "search_files", args, environ={}, getcwd=lambda: str(tmp_path))
+        inspected = module.inspect_search_files_call(args, environ={}, getcwd=lambda: str(tmp_path),
+                                                     check_target=lambda *a: None)
+        return intent, inspected
+
+    assert both("package\\.json") == (("json", repo), (repo, "json"))
+    assert both("package.json") == (None, None)
+    assert both("Widget|config\\.json") == (None, None)
+
+
+def test_search_files_modes_judge_alternations_by_name_and_text_as_a_whole(load_plugin, tmp_path):
+    # One parsed outcome for every output mode: an identifier alternation is
+    # judged name by name in either order, a text pattern as a whole.
+    repo = _make_index(tmp_path)
+    inspect = load_plugin("search_intent").inspect_search_files_call
+
+    def touch(pattern, mode):
+        return inspect({"pattern": pattern, "path": str(repo), "output_mode": mode}, environ={},
+                       getcwd=lambda: str(tmp_path), check_target=lambda *a: None)
+
+    for mode in ("count", "files_only"):
+        for pattern in ("Widget|API\\.JSON", "API\\.JSON|Widget", "package\\.json"):
+            assert touch(pattern, mode) == (repo, None), (pattern, mode)
+        for pattern in ("Widget|Settings", "Settings|Widget", "package.json", "config", "README.md"):
+            assert touch(pattern, mode) is None, (pattern, mode)
+    for pattern, symbol in (("Widget|API\\.JSON", "Widget"), ("API\\.JSON|Widget", "JSON")):
+        assert touch(pattern, "content") == (repo, symbol)

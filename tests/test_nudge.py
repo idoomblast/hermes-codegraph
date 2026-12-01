@@ -860,3 +860,63 @@ def test_live_probe_search_shapes_reach_symbol_tiers(load_plugin, tmp_path):
     assert tier("terminal", tilde_basic, terminal_result) == T2
     regex_leg_first = {"command": "rg 'W.*get' src; rg -n 'Gadget|Widget' src"}
     assert tier("terminal", regex_leg_first, terminal_result) == T3
+
+
+# ---------------------------------------------------------------------------
+# gate round 1 remediation through the production middleware
+# ---------------------------------------------------------------------------
+
+
+def _production(load_plugin):
+    module = load_plugin("nudge")
+    policy = module.NudgePolicy(which=lambda _: "/bin/codegraph")
+    return module.make_tool_execution_middleware(policy)
+
+
+def test_search_files_policy_agrees_with_classifier_on_alternations(load_plugin, tmp_path):
+    wrap = _production(load_plugin)
+    classify = load_plugin("search_intent").classify_search
+    repo = tmp_path / "repo"
+    _source_file(repo)
+    result = _search_result()
+
+    def fire(pattern, sid, cwd):
+        return _dispatch(wrap, "search_files", {"pattern": pattern, "path": str(repo)}, result,
+                         session_id=sid, cwd=str(cwd), environ={}, getcwd=lambda: str(cwd))
+
+    def intent(pattern):
+        return classify("search_files", {"pattern": pattern, "path": str(repo)},
+                        environ={}, getcwd=lambda: str(repo))
+
+    for pattern in ("Widget|API\\.JSON", "API\\.JSON|Widget"):
+        assert intent(pattern) is not None
+        assert _tier_of(fire(pattern, "in " + pattern, repo)) == T1, pattern
+    # A config word vetoes the call: no tier and no first-touch hint either.
+    for pattern in ("Widget|Settings", "Settings|Widget", "Widget|API\\.config"):
+        assert intent(pattern) is None
+        assert fire(pattern, "cross " + pattern, tmp_path) is result, pattern
+        assert fire(pattern, "in " + pattern, repo) is result, pattern
+    # An ordinary text search is still a repository touch.
+    _passive_member(result, fire("W.*get", "text", tmp_path))
+
+
+def test_terminal_text_leg_targets_pass_policy_target_checks(load_plugin, tmp_path):
+    wrap = _production(load_plugin)
+    repo = tmp_path / "repo"
+    _source_file(repo)
+    other = _source_file(tmp_path / "other")
+    (repo / "config").mkdir()
+    (repo / "config/main.py").touch()
+    (repo / "alias.py").symlink_to(repo / "config/main.py")
+    (repo / "escape.py").symlink_to(other)
+    result = '{"output":"src/main.py:1:Widget","exit_code":0}'
+
+    def fire(command):
+        return _dispatch(wrap, "terminal", {"command": command}, result, session_id=command,
+                         cwd=str(repo), environ={}, getcwd=lambda: str(repo))
+
+    for leg in ("rg 'a.b' alias.py", "rg 'a.b' escape.py", "rg 'a.b' missing.py",
+                "rg -e Widget -e Other alias.py", "rg -e Widget -e Other escape.py"):
+        for command in (f"{leg}; rg Widget src", f"rg Widget src; {leg}"):
+            assert fire(command) is result, command
+    assert _tier_of(fire("rg 'a.b' src/main.py; rg Widget src")) == T1

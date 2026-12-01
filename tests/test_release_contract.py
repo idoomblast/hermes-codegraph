@@ -144,7 +144,21 @@ def test_v020_contributing_allows_only_the_passive_native_read_hint():
 def test_usage_quotes_the_live_advisory_wording(load_plugin):
     nudge = load_plugin("nudge")
     usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    for tier in (nudge.T1, nudge.T2, nudge.T3):
-        assert f"`{tier}`" in usage, f"docs/USAGE.md tier table is stale: {tier!r}"
+    lines = usage.splitlines()
+    for name in ("T1", "T2", "T3"):
+        row = next((line for line in lines if line.startswith(f"| {name} |")), None)
+        assert row is not None, f"docs/USAGE.md has no {name} tier row"
+        assert row.rstrip().endswith(f"| `{getattr(nudge, name)}` |"), f"docs/USAGE.md {name} row is stale"
     heading, advisory = nudge._INDEXED_HINT.split("\n")
-    assert f'"{heading}\\n{advisory}"' in usage, "docs/USAGE.md indexed hint text is stale"
+    emits = next((line for line in lines if "Indexed cross-repo touch" in line), None)
+    assert emits is not None, "docs/USAGE.md has no indexed cross-repo touch bullet"
+    hint_line = lines[lines.index(emits) + 1]
+    assert f'"{heading}\\n{advisory}"' in hint_line, "docs/USAGE.md indexed hint text is stale"
+
+
+def test_development_routing_paragraph_allows_identifier_alternations():
+    development = (REPO_ROOT / "docs/DEVELOPMENT.md").read_text(encoding="utf-8")
+    routing = next(line for line in development.splitlines() if "apply `_codegraph_nudge`" in line)
+    norm = _normalize(routing)
+    assert "single" not in norm, "routing paragraph still restricts nudges to a single symbol"
+    assert "alternation" in norm and "first alternative" in norm
