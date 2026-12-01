@@ -937,15 +937,35 @@ def test_terminal_tilde_skip_uses_the_production_inspector(load_plugin, tilde_tr
 
 
 def test_terminal_tilde_skip_leaves_ordinary_calls_routed(load_plugin, tilde_tree):
-    # Only an unquoted `~` is refused: the same search through an absolute or relative path,
-    # and a quoted or escaped `~` (literal text to Bash) or one in a heredoc body, still route.
+    # Only an unquoted `~` in a word is refused: the same search through an absolute or relative
+    # path, and a quoted or escaped `~` or one in a `#` comment or heredoc body (Bash never expands
+    # those), still route.
     repo = tilde_tree / "h/repo"
     home = {"HOME": str(tilde_tree / "h")}
     for cwd, command in ((tilde_tree, f"cd {repo} && rg Widget src"), (tilde_tree, f"rg Widget {repo}/src"),
                          (repo, "rg Widget src"), (repo, "echo 'see ~/notes' && rg Widget src"),
                          (repo, 'echo "~/x" && rg Widget src'), (repo, "echo \\~/x && rg Widget src"),
-                         (repo, "cat <<'EOF'\n~/notes\nEOF\nrg Widget src")):
+                         (repo, "cat <<'EOF'\n~/notes\nEOF\nrg Widget src"),
+                         (repo, "cat <<EOF\n~/notes\nEOF\nrg Widget src"), (repo, "rg Widget src # see ~/notes")):
         assert _terminal(load_plugin, cwd, command, environ=home) == ("Widget", repo), command
+
+
+def test_terminal_cwd_tilde_expands_from_the_process_home_like_the_host(load_plugin, tilde_tree, monkeypatch):
+    # TERMINAL_CWD is not a tool argument: the host expands its `~` with os.path.expanduser in the
+    # gateway process, so the classifier anchors relative paths in the same directory.
+    h = tilde_tree / "h"
+    monkeypatch.setenv("HOME", str(h))
+    environ = {"TERMINAL_CWD": "~/repo"}
+    assert _terminal(load_plugin, tilde_tree, "rg Widget src", environ=environ) == ("Widget", h / "repo")
+    assert _classify(load_plugin, "search_files", {"pattern": "Widget", "path": "src"}, environ=environ,
+                     getcwd=lambda: str(tilde_tree)) == ("Widget", h / "repo")
+    module = load_plugin("search_intent")
+    inspection = module.inspect_terminal_call({"command": "rg Widget src"}, environ=environ,
+                                              getcwd=lambda: str(tilde_tree), check_target=lambda *a: None)
+    assert inspection is not None and inspection.anchors == (h / "repo/src",)
+    anchor, symbol = module.inspect_search_files_call({"pattern": "Widget", "path": "src"}, environ=environ,
+                                                      getcwd=lambda: str(tilde_tree), check_target=lambda *a: None)
+    assert (anchor, symbol) == (h / "repo/src", "Widget")
 
 
 @pytest.mark.parametrize("word", ["a~b", "a=~/x", "x:~/y", "PATH=a:~/bin", "a=~", "--include=~/y"])

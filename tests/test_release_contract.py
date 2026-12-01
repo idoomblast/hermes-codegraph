@@ -203,25 +203,28 @@ _TILDE_SKIP = "a `~` word skips the call"
 # beside the rule, and the workdir/path coverage cannot be dropped silently.
 _TILDE_SENTENCES = {
     "README.md": [
-        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~`).",
-        "The classifier never expands `~` (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`;"
+        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~` in the commands and arguments it reads).",
+        "The classifier never expands `~` in a command or tool argument (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`;"
     ],
     "docs/USAGE.md": [
-        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier never expands `~`;",
+        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier never expands `~` in the commands and arguments it reads;",
         "`path` (default `.`) does not start with `~` and is not a config/text-only path or glob;",
-        "- **Tilde:** The classifier never expands `~`: Bash expands it from the terminal's own `HOME`, which a tool middleware is never given, so a `~` word skips the call.",
-        "This covers any unquoted `~` in the command (at a word start, mid-word, or after `=` or `:`), a `workdir` starting with `~`, and a `search_files` `path` starting with `~`.",
-        "A quoted or escaped `~` is literal text to Bash and stays an ordinary name.",
-        "`$`, `` ` ``, subshells `()`, brace expansions `{}`, any unquoted `~`, a `workdir` or `search_files` `path` starting with `~` (the classifier never expands `~`, so a `~` word skips the call;"
+        "- **Tilde:** The classifier never expands `~` in a command or tool argument: Bash expands it from the terminal's own `HOME`, which a tool middleware is never given, so a `~` word skips the call.",
+        "This covers any unquoted `~` in a command word (at a word start, mid-word, or after `=` or `:`), a `workdir` starting with `~`, and a `search_files` `path` starting with `~`.",
+        "Bash never expands a quoted or escaped `~`, or one in a `#` comment or a heredoc body, so these stay ordinary text.",
+        "`TERMINAL_CWD` is not a tool argument: on the local backend the host expands its `~` with `os.path.expanduser` in the gateway process, so the classifier anchors relative paths there too.",
+        "`$`, `` ` ``, subshells `()`, brace expansions `{}`, any unquoted `~`, a `workdir` or `search_files` `path` starting with `~` (the classifier never expands `~` in a command or tool argument, so a `~` word skips the call;"
     ],
     "docs/DEVELOPMENT.md": [
-        "The classifier never expands `~`: Bash expands it from the terminal's own `HOME`, and the host passes a tool middleware no environment (every `run_tool_execution_middleware` caller sends identity fields only), so the gateway's process `HOME` would be a guess.",
-        "Any unquoted `~` therefore raises, a superset of the word-start and assignment positions Bash expands, and `_terminal_workdir` and `_search_files_path` refuse a `workdir` or `path` starting with `~` the same way;",
+        "The classifier never expands `~` in a command or tool argument: Bash expands it from the terminal's own `HOME`, and the host passes a tool middleware no environment (every `run_tool_execution_middleware` caller sends identity fields only), so the gateway's process `HOME` would be a guess.",
+        "Any unquoted `~` in a word therefore raises (a superset of the word-start and assignment positions Bash expands;",
+        "`#` comments and heredoc bodies are skipped before words are read, and Bash never expands `~` there), and `_terminal_workdir` and `_search_files_path` refuse a `workdir` or `path` starting with `~` the same way;",
         "a `~` word skips the call.",
+        "A `~` in `TERMINAL_CWD` is still expanded from the process `HOME`: on the local backend the host expands that variable with `os.path.expanduser` in the gateway process too, so the same `TERMINAL_CWD` value names the same directory in both.",
         "Rejects `()`, `$`, `` ` ``, `{}`, `\\r`, `~`, unquoted `*?[]` outside `--include=`, numeric input FDs (`0<`), and unsupported redirections (`<`, `>`)."
     ],
     "docs/DESIGN-CONTRACT.md": [
-        "It never expands `~`, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`)."
+        "It never expands `~` in a command or tool argument, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`)."
     ]
 }
 
