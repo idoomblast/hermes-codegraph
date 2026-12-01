@@ -1005,6 +1005,8 @@ def test_terminal_tilde_needs_a_canonical_home(load_plugin, tilde_tree):
     command = "grep Widget ~; grep Widget src/main.py"
     assert _terminal(load_plugin, repo, command, environ={"HOME": str(source)}) == ("Widget", repo)
     assert _terminal(load_plugin, repo, command, environ={"HOME": f"{source}/"}) is None
+    assert _terminal(load_plugin, repo, "grep Widget ~/; grep Widget src/main.py",
+                     environ={"HOME": str(source)}) is None
     # A caller-written leading '//' stays a remote-style operand.
     for command in (f"cd /{repo} && rg Widget src", f"rg Widget /{repo}/src"):
         assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(h)}) is None, command
