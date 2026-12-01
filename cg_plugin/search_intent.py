@@ -462,15 +462,16 @@ def _scan_segments(text, home=None):
                     peek += 2
                 if peek < len(text) and text[peek] not in "/ \t\n;|&<>":
                     raise ValueError("unsupported tilde prefix")
-                if not (isinstance(home, str) and os.path.isabs(home) and "\0" not in home):
-                    raise ValueError("tilde without an absolute HOME")
-                # Drop HOME's trailing separators so `~/x` with HOME=/ spells
-                # `/x`, never a remote-style `//x`.
-                expansion = home.rstrip("/")
-                if peek == len(text) or text[peek] != "/":
-                    expansion = expansion or "/"
+                # Only a canonical HOME expands, verbatim: absolute, already
+                # normalized, not '/' and without a leading '//'. Any other
+                # spelling makes Bash name a path that normalizing would change
+                # (`h/` keeps `file/`, `//h` is a remote-style operand).
+                if not (isinstance(home, str) and os.path.isabs(home) and home != "/"
+                        and not home.startswith("//") and "\0" not in home
+                        and os.path.normpath(home) == home):
+                    raise ValueError("tilde without a canonical HOME")
                 started = True
-                word.extend(expansion)
+                word.extend(home)
                 continue
             if ch in "()" or (awaiting is None and ch in "$`{}\r"):
                 raise ValueError("unsupported shell syntax")
@@ -904,10 +905,13 @@ def _validate_pipeline(pipeline, cdpath):
     if first.heredoc:
         raise ValueError("unsupported heredoc recipient")
     if program in _SEARCH_OPTIONS:
+        kind = "search"
         symbol, operands = _search_operands(program, body)
-        # A text search routes no symbol, so it no longer discards the symbol
-        # searches beside it, but its targets are checked like any others.
-        kind = "search" if symbol is not None else "text"
+        # Any search that is not a symbol lookup skips the whole call, in any
+        # leg, reachable or not: its targets would otherwise escape the scope
+        # check, and its pattern may hide names the veto never saw.
+        if symbol is None:
+            raise ValueError("not a symbol search")
     elif program in _READER_OPTIONS and program != "wc":
         kind, symbol = "read", None
         operands = _reader_operands(program, body)
@@ -1002,14 +1006,11 @@ def inspect_terminal_call(args, *, environ, getcwd, check_target=None) -> Option
 
         anchors = []
         symbol = None
-        routes = False
         for candidate in _scan_candidates(chains, cwd, check_target):
-            # Text-search targets join the scope check but route nothing.
             anchors.extend(candidate.anchors)
-            routes |= candidate.kind != "text"
             if symbol is None:
                 symbol = candidate.symbol
-        if anchors and routes:
+        if anchors:
             return TerminalInspection("read" if symbol is None else "search", symbol, tuple(anchors))
     except (ValueError, IndexError, TypeError, OSError, RuntimeError):
         return None

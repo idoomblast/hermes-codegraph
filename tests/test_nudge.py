@@ -858,8 +858,11 @@ def test_live_probe_search_shapes_reach_symbol_tiers(load_plugin, tmp_path):
     assert tier("search_files", alternation, _search_result()) == T1
     tilde_basic = {"command": "cd ~/repo && grep -rn 'Widget\\|Gadget' src | head -5"}
     assert tier("terminal", tilde_basic, terminal_result) == T2
+    # A regex leg beside a symbol leg skips the call and spends no tier.
     regex_leg_first = {"command": "rg 'W.*get' src; rg -n 'Gadget|Widget' src"}
-    assert tier("terminal", regex_leg_first, terminal_result) == T3
+    assert tier("terminal", regex_leg_first, terminal_result) is None
+    extended = {"command": "rg -n 'Gadget|Widget' src | head -20"}
+    assert tier("terminal", extended, terminal_result) == T3
 
 
 # ---------------------------------------------------------------------------
@@ -900,11 +903,12 @@ def test_search_files_policy_agrees_with_classifier_on_alternations(load_plugin,
     _passive_member(result, fire("W.*get", "text", tmp_path))
 
 
-def test_terminal_text_leg_targets_pass_policy_target_checks(load_plugin, tmp_path):
+def test_terminal_non_symbol_legs_leave_results_unchanged_in_production(load_plugin, tmp_path):
     wrap = _production(load_plugin)
     repo = tmp_path / "repo"
     _source_file(repo)
     other = _source_file(tmp_path / "other")
+    elsewhere = other.parent  # another indexed repository
     (repo / "config").mkdir()
     (repo / "config/main.py").touch()
     (repo / "alias.py").symlink_to(repo / "config/main.py")
@@ -915,8 +919,15 @@ def test_terminal_text_leg_targets_pass_policy_target_checks(load_plugin, tmp_pa
         return _dispatch(wrap, "terminal", {"command": command}, result, session_id=command,
                          cwd=str(repo), environ={}, getcwd=lambda: str(repo))
 
-    for leg in ("rg 'a.b' alias.py", "rg 'a.b' escape.py", "rg 'a.b' missing.py",
-                "rg -e Widget -e Other alias.py", "rg -e Widget -e Other escape.py"):
-        for command in (f"{leg}; rg Widget src", f"rg Widget src; {leg}"):
+    for leg in ("rg 'a.b' alias.py", "rg 'a.b' escape.py", "rg 'a.b' missing.py", "rg 'a.b' src/main.py",
+                "rg -e Widget -e Other src", f"rg 'a.b' {elsewhere}", f"rg -e Widget -e Other {elsewhere}",
+                "grep -F -e 'Widget\nconfig' src/main.py", "grep --regexp='Widget\nconfig' src/main.py",
+                "grep 'Widget\nconfig' src/main.py", "grep -n '[' src/main.py"):
+        for command in (f"{leg}; rg Widget src", f"rg Widget src; {leg}", f"{leg} & rg Widget src",
+                        f"rg Widget src & {leg}", f"{leg} & cat src/main.py", f"cat src/main.py; {leg}"):
             assert fire(command) is result, command
-    assert _tier_of(fire("rg 'a.b' src/main.py; rg Widget src")) == T1
+    assert _tier_of(fire("rg Widget src; grep Widget src/main.py")) == T1
+    # The policy symlink check alone rejects these: every resolved anchor
+    # lies in one repository, so the single-repository check would pass.
+    for command in ("rg Widget escape.py", f"rg Widget escape.py; rg Widget {elsewhere}", "cat escape.py"):
+        assert fire(command) is result, command

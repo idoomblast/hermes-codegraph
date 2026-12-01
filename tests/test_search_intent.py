@@ -823,8 +823,8 @@ def test_terminal_alternation_respects_dialect_and_rejects_non_symbols(load_plug
     assert _terminal(load_plugin, source_repo, command) is None
 
 
-def test_terminal_non_symbol_search_leg_no_longer_vetoes_the_chain(load_plugin, source_repo):
-    # Live probe: one regex leg after valid symbol legs used to discard the whole command.
+def test_terminal_live_probe_regex_leg_skips_the_whole_command(load_plugin, source_repo):
+    # Live probe: one regex leg beside symbol legs skips the whole command.
     (source_repo / "services").mkdir()
     (source_repo / "services/api.service.js").touch()
     command = (
@@ -833,18 +833,35 @@ def test_terminal_non_symbol_search_leg_no_longer_vetoes_the_chain(load_plugin, 
         "grep -rn \"handleClose\" --include=*.js . ; echo '--- type param sendReply:' && "
         "grep -n \"params.type\\|type,\" services/api.service.js | head -20"
     )
-    assert _terminal(load_plugin, source_repo.parent, command) == ("clearCache", source_repo)
-    for command in ("rg 'Widget.*' src; rg Widget src", "rg -e Widget -e Other src; rg Widget src",
-                    "grep -n 'a.b' src/main.py | head -5 && rg Widget src"):
-        assert _terminal(load_plugin, source_repo, command) == ("Widget", source_repo), command
+    assert _terminal(load_plugin, source_repo.parent, command) is None
 
 
-@pytest.mark.parametrize("command", ["rg 'Widget.*' src", "grep -rn 'params.type\\|type,' src"])
-def test_terminal_text_search_leg_routes_nothing_but_joins_the_scope_check(load_plugin, source_repo, command):
-    assert _inspect(load_plugin, source_repo, command) is None
-    assert _inspect(load_plugin, source_repo, f"cat src/main.py; {command}") == (
-        "read", None, (source_repo / "src/main.py", source_repo / "src"),
-    )
+_NON_SYMBOL_LEGS = [
+    "rg 'Widget.*' src", "grep -rn 'params.type\\|type,' src", "rg -e Widget -e Other src",
+    "grep -n 'a.b' src/main.py | head -5",
+    # GNU grep reads a newline inside one pattern argument as a pattern list.
+    "grep -F -e 'Widget\nconfig' src/main.py", "grep 'Widget\nconfig' src/main.py",
+    "grep --regexp='Widget\nconfig' src/main.py", "grep -F 'Widget\nOther' src/main.py",
+    "grep 'Widget\nOther' src/main.py", "rg 'Widget\nOther' src",
+    # Expressions the engines reject.
+    "grep -n '[' src/main.py", "rg '[' src",
+]
+
+
+@pytest.mark.parametrize("leg", _NON_SYMBOL_LEGS)
+@pytest.mark.parametrize("shape", [
+    "{leg}; {sym}", "{sym}; {leg}", "{leg} && {sym}", "{sym} || {leg}",
+    "{leg} & {sym}", "{sym} & {leg}", "cd . || {leg}; {sym}",
+])
+def test_terminal_any_non_symbol_search_leg_skips_the_whole_call(load_plugin, source_repo, leg, shape):
+    command = shape.format(leg=leg, sym="rg Widget src")
+    assert _terminal(load_plugin, source_repo, command) is None
+
+
+@pytest.mark.parametrize("leg", _NON_SYMBOL_LEGS)
+def test_terminal_non_symbol_search_beside_a_read_skips_the_call(load_plugin, source_repo, leg):
+    assert _inspect(load_plugin, source_repo, leg) is None
+    assert _inspect(load_plugin, source_repo, f"cat src/main.py; {leg}") is None
 
 
 @pytest.mark.parametrize("leg", [
@@ -912,7 +929,7 @@ def test_terminal_live_probe_tilde_chain_with_basic_alternation(load_plugin, tmp
 
 
 # ---------------------------------------------------------------------------
-# gate round 1 remediation: text-leg targets, matcher conflicts, tilde edges
+# gate remediation: non-symbol legs, matcher conflicts, tilde edges
 # ---------------------------------------------------------------------------
 
 
@@ -929,18 +946,14 @@ def linked_repo(source_repo):
     return source_repo
 
 
-@pytest.mark.parametrize("target", ["alias.py", "escape.py", "missing.py"])
+@pytest.mark.parametrize("target", ["alias.py", "escape.py", "missing.py", "src/main.py"])
 @pytest.mark.parametrize("pattern", ["'a.b'", "-e Widget -e Other"])
-def test_terminal_text_search_leg_targets_are_resolved_and_checked(load_plugin, linked_repo, target, pattern):
+def test_terminal_non_symbol_leg_skips_the_call_whatever_its_target(load_plugin, linked_repo, target, pattern):
     leg = f"rg {pattern} {target}"
     assert _terminal(load_plugin, linked_repo, f"{leg}; rg Widget src") is None
     assert _terminal(load_plugin, linked_repo, f"rg Widget src; {leg}") is None
-
-
-def test_terminal_text_search_leg_resolves_only_reachable_targets(load_plugin, linked_repo):
-    assert _terminal(load_plugin, linked_repo, "rg 'a.b' src/main.py; rg Widget src") == ("Widget", linked_repo)
-    command = "cd repo || rg 'a.b' missing.py; rg Widget src"
-    assert _terminal(load_plugin, linked_repo.parent, command) == ("Widget", linked_repo)
+    command = f"cd repo || {leg}; rg Widget src"
+    assert _terminal(load_plugin, linked_repo.parent, command) is None
 
 
 @pytest.mark.parametrize("command", [
@@ -975,19 +988,26 @@ def test_terminal_tilde_prefix_follows_line_continuations(load_plugin, tilde_tre
         assert _terminal(load_plugin, tilde_tree, command, environ=home) is None, command
 
 
-def test_terminal_tilde_from_root_or_slash_terminated_home(load_plugin, tilde_tree):
-    repo = tilde_tree / "h/repo"
-    for command in (f"cd ~{repo} && rg Widget src", f"rg Widget ~{repo}/src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) == ("Widget", repo), command
-    assert _terminal(load_plugin, tilde_tree, "cd ~/repo && rg Widget src",
-                     environ={"HOME": str(tilde_tree / "h") + "/"}) == ("Widget", repo)
-    # A bare tilde from root HOME is '/' itself, not an empty word.
+def test_terminal_tilde_needs_a_canonical_home(load_plugin, tilde_tree):
+    # Only an absolute, normalized HOME other than '/' expands, verbatim; a
+    # HOME Bash would spell differently from its normal form skips the call.
+    h, repo = tilde_tree / "h", tilde_tree / "h/repo"
+    commands = ("cd ~/repo && rg Widget src", "rg Widget ~/repo/src", "cd ~ && cd repo && rg Widget src")
+    for home in (f"{h}/", f"{h}//", f"{h}/.", f"{tilde_tree}/hroot/../h", f"{tilde_tree}//h", f"/{h}"):
+        for command in commands:
+            assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": home}) is None, (home, command)
     relative = str(repo).lstrip("/")
-    assert _terminal(load_plugin, tilde_tree, f"cd ~ && cd {relative} && rg Widget src",
-                     environ={"HOME": "/"}) == ("Widget", repo)
+    for command in (f"cd ~{repo} && rg Widget src", f"rg Widget ~{repo}/src",
+                    f"cd ~ && cd {relative} && rg Widget src"):
+        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) is None, command
+    # A HOME naming a file: bare `~` is that file, and `file/` names no file.
+    source = repo / "src/main.py"
+    command = "grep Widget ~; grep Widget src/main.py"
+    assert _terminal(load_plugin, repo, command, environ={"HOME": str(source)}) == ("Widget", repo)
+    assert _terminal(load_plugin, repo, command, environ={"HOME": f"{source}/"}) is None
     # A caller-written leading '//' stays a remote-style operand.
     for command in (f"cd /{repo} && rg Widget src", f"rg Widget /{repo}/src"):
-        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": "/"}) is None, command
+        assert _terminal(load_plugin, tilde_tree, command, environ={"HOME": str(h)}) is None, command
 
 
 @pytest.mark.parametrize(("pattern", "symbol"), [("Widget|API\\.JSON", "Widget"), ("API\\.JSON|Widget", "JSON")])

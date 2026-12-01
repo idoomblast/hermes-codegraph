@@ -158,21 +158,36 @@ A call qualifies only when all of the following hold:
   - **Explicit read-only and search examples:**
     - `cd repo && rg -n -A 3 Widget src | head -40`
     - `sed -n '1,50p' src/main.py`
-  - **Allowed options and syntax:** shared flags `-nwiHF` / `--line-number` / `--fixed-strings` / `--word-regexp` / `--ignore-case` / `--with-filename`, recursive flags (`-r`/`-R`/`--recursive` where supported), context `-A`/`-B`/`-C` (`--after-context`/`--before-context`/`--context`) with decimal counts, `-e`/`--regexp` (one pattern; several make a text search), grep-family `-E`/`--extended-regexp`, grep `--include=...` / rg `-g`/`--glob` with simple source globs (`*.ext` or literal filenames), `head`/`tail` numeric shorthand (`-50`), `sed -n` print/quit scripts (`1,50p`, `10q`), and `awk` `NR`/`FNR` print-only scripts (`NR<=50{print}`).
+  - **Allowed options and syntax:** shared flags `-nwiHF` / `--line-number` / `--fixed-strings` / `--word-regexp` / `--ignore-case` / `--with-filename`, recursive flags (`-r`/`-R`/`--recursive` where supported), context `-A`/`-B`/`-C` (`--after-context`/`--before-context`/`--context`) with decimal counts, `-e`/`--regexp` (one pattern; several skip the call), grep-family `-E`/`--extended-regexp`, grep `--include=...` / rg `-g`/`--glob` with simple source globs (`*.ext` or literal filenames), `head`/`tail` numeric shorthand (`-50`), `sed -n` print/quit scripts (`1,50p`, `10q`), and `awk` `NR`/`FNR` print-only scripts (`NR<=50{print}`).
   - **Pattern dialects:** a search pattern follows the same identifier grammar as `search_files`, read in the searcher's own dialect. `grep` is basic regex (`\|` alternates and `(`/`)` are literal), `egrep`, `grep -E`, `rg`, `ag` and `ack` are extended regex (`|` alternates and `\(`/`\)` are literal), and `-F`/`--fixed-strings`/`fgrep` match one plain identifier. Two grep matchers (`-E` with `-F`, `egrep -F`, `fgrep -E`) skip the call, as GNU grep rejects them.
-  - **Text-search legs:** in a chain, a read-only search whose pattern is not a symbol (a regex, several `-e` patterns) is validated like any search and routes nothing. Its reachable targets must exist, pass the same config-path and symlink checks, and resolve to the same repository as the rest of the call. It no longer discards the symbol searches in other legs, and a chain whose only searches are text searches gets no symbol nudge.
+  - **Non-symbol search legs:** every search leg in the command must be a symbol lookup. A search whose pattern is not one (a regex, several `-e` patterns, a pattern argument holding a newline, which GNU grep reads as a pattern list) skips the whole call, in any leg, whether or not that leg can run, and including `&` legs.
+  - **Tilde:** an unquoted word-leading `~` or `~/` (after joining line continuations) expands to the call environment's `HOME` verbatim, only when that `HOME` is canonical: absolute, already normalized (no trailing `/`, `//`, `.` or `..` components), not `/` and not starting with `//`. With any other `HOME` the call is skipped.
 - All resolved target anchors must exist on disk and resolve to the same `RepoStatus` (same indexed repository or same unindexed Git repository, found by walking up to `.codegraph/codegraph.db` or `.git`, without symlink repository-boundary escapes).
 
 The classifier never executes the search command, examines result metadata, consults index contents, or auto-initializes or auto-syncs an index. Not every identifier-shaped word is treated as reliably symbolic; unknown natural-language cases are a heuristic limitation and are skipped.
 
 ### Exclusions and skip classes
 
+#### Skipped calls
+
 No `_codegraph_nudge` or `_codegraph_hint` is added, and the original result is returned unchanged, for:
 
-- **Remote, dynamic, or malformed syntax:** remote/URI targets containing `:` or starting with `//`; path-qualified commands (`/usr/bin/rg`); `$`, `` ` ``, subshells `()`, brace expansions `{}`, `~user`/`~+`/`~-` or quoted-suffix tilde prefixes (an unquoted word-leading `~` or `~/` expands to the call environment's absolute `HOME`, after joining line continuations; without one the call is skipped), unquoted glob metacharacters (`*?[]`) outside grep `--include=`; active `$`/` `` ` inside double quotes or unquoted heredocs; malformed quotes, dangling escapes, unfinished connectors, commands over 8 KiB, NUL bytes, or non-false `background`.
+- **Remote, dynamic, or malformed syntax:** remote/URI targets containing `:` or starting with `//`; path-qualified commands (`/usr/bin/rg`); `$`, `` ` ``, subshells `()`, brace expansions `{}`, `~user`/`~+`/`~-` or quoted-suffix tilde prefixes, and any `~` without a canonical call-environment `HOME` (see the tilde rule above); unquoted glob metacharacters (`*?[]`) outside grep `--include=`; active `$`/` `` ` inside double quotes or unquoted heredocs; malformed quotes, dangling escapes, unfinished connectors, commands over 8 KiB, NUL bytes, or non-false `background`.
 - **Unsupported redirections and pipelines:** `<`, `>`, numeric input descriptors (`0<`), non-filter pipeline stages, `wc` as a standalone reader, or `sed`/`awk` scripts outside the print-only allowlist.
 - **Ambiguous or restricted paths:** config/docs components, stems, or suffixes; `CDPATH` ambiguity on bare relative `cd`/`pushd`; `..` traversal across a symlinked logical cwd whose logical parent differs from its physical parent; symlinks crossing repository boundaries; or targets spanning multiple repositories.
-- **Non-symbol / non-indexed exclusions:** regex patterns other than identifier alternations, multi-word patterns, `target="files"`, `files_only`/`count`, unknown flags, implicit-stdin grep, unindexed Git repos (no symbol `_codegraph_nudge`; only one passive `_codegraph_hint`), marker-only `.codegraph` directories without `codegraph.db`, and non-Git directories (completely silent). A `codegraph` call itself resets the streak but returns its own result unchanged.
+- **Terminal non-symbol searches:** a terminal command with any search leg that is not a symbol lookup (regex patterns other than identifier alternations, several `-e` patterns, a pattern argument holding a newline, multi-word patterns), in any leg, reachable or not; unknown flags; implicit-stdin grep; and two grep matchers.
+- **Config vetoes:** a config word in any looked-up name, on both `search_files` and terminal paths.
+- **Non-Git targets:** non-Git directories and marker-only `.codegraph` directories without `codegraph.db` and without `.git` stay completely silent.
+
+#### No symbol tier
+
+These calls are still repository touches. They never get `_codegraph_nudge`, but they may get the one passive first-touch `_codegraph_hint` described in [Passive first-touch hints](#passive-first-touch-hints-_codegraph_hint):
+
+- `search_files` with a text pattern (a regex that is not an identifier alternation, or a multi-word pattern), `target="files"` (simple filename glob), or `output_mode` of `files_only` or `count`.
+- Static terminal reads (`cat`, `head`, `sed -n`, and the other allowlisted viewers).
+- Unindexed Git repositories: one status notice per session and repository, and no symbol nudge for any search.
+
+A `codegraph` call itself resets the streak but returns its own result unchanged.
 
 ### Tiers, reset, and cap
 

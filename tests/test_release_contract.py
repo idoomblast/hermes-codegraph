@@ -146,14 +146,34 @@ def test_usage_quotes_the_live_advisory_wording(load_plugin):
     usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
     lines = usage.splitlines()
     for name in ("T1", "T2", "T3"):
-        row = next((line for line in lines if line.startswith(f"| {name} |")), None)
-        assert row is not None, f"docs/USAGE.md has no {name} tier row"
-        assert row.rstrip().endswith(f"| `{getattr(nudge, name)}` |"), f"docs/USAGE.md {name} row is stale"
+        text = getattr(nudge, name)
+        assert "|" not in text and "`" not in text
+        rows = [line for line in lines if line.startswith(f"| {name} |")]
+        assert len(rows) == 1, f"docs/USAGE.md needs exactly one {name} tier row"
+        cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
+        assert len(cells) == 3 and cells[0] == name, f"docs/USAGE.md {name} row is not a three-cell tier row"
+        assert cells[2] == f"`{text}`", f"docs/USAGE.md {name} row is stale"
+    # Each bullet quotes exactly one emitted string, and it is the live one.
+    quoted = re.compile(r'`("[^`]*")`')
     heading, advisory = nudge._INDEXED_HINT.split("\n")
-    emits = next((line for line in lines if "Indexed cross-repo touch" in line), None)
+    emits = next((i for i, line in enumerate(lines) if "Indexed cross-repo touch" in line), None)
     assert emits is not None, "docs/USAGE.md has no indexed cross-repo touch bullet"
-    hint_line = lines[lines.index(emits) + 1]
-    assert f'"{heading}\\n{advisory}"' in hint_line, "docs/USAGE.md indexed hint text is stale"
+    assert quoted.findall(lines[emits + 1]) == [f'"{heading}\\n{advisory}"'], \
+        "docs/USAGE.md indexed hint text is stale"
+    suffix = nudge._READ_HINT[len(nudge._INDEXED_HINT):]
+    assert quoted.findall(lines[emits + 2]) == [f'"{suffix}"'], "docs/USAGE.md read hint suffix is stale"
+
+
+def test_usage_exclusions_keep_passive_touches_out_of_the_skipped_class():
+    usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    section = usage.split("\n### Exclusions and skip classes\n", 1)[1].split("\n### ", 1)[0]
+    skipped, _, passive = section.partition("\n#### No symbol tier")
+    assert "\n#### Skipped calls" in skipped and passive, \
+        "docs/USAGE.md must separate skipped calls from passive touches"
+    assert "No `_codegraph_nudge` or `_codegraph_hint` is added" in skipped
+    for touch in ('`target="files"`', "`files_only`", "`count`", "text pattern", "Unindexed Git"):
+        assert touch not in skipped, f"{touch} is a passive touch, not a skipped call"
+        assert touch in passive, f"{touch} is missing from the no-symbol-tier class"
 
 
 def test_development_routing_paragraph_allows_identifier_alternations():
