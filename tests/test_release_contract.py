@@ -197,14 +197,64 @@ def test_usage_quotes_the_live_hint_at_its_emission_point(load_plugin):
 
 
 _TILDE_RULE = "never expands `~`"
+_TILDE_SKIP = "a `~` word skips the call"
+# Every sentence of these docs that mentions `~` (outside code fences), verbatim. Changing what any
+# of them says about tilde must update this pin, so a sentence promising an expansion cannot slip in
+# beside the rule, and the workdir/path coverage cannot be dropped silently.
+_TILDE_SENTENCES = {
+    "README.md": [
+        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~`).",
+        "The classifier never expands `~` (the terminal's `HOME` is not visible to a tool middleware), so a `~` word skips the call, as does a `workdir` or `search_files` `path` starting with `~`;"
+    ],
+    "docs/USAGE.md": [
+        "`~` in these tool arguments expands from the gateway process `HOME` (the search classifier never expands `~`;",
+        "`path` (default `.`) does not start with `~` and is not a config/text-only path or glob;",
+        "- **Tilde:** The classifier never expands `~`: Bash expands it from the terminal's own `HOME`, which a tool middleware is never given, so a `~` word skips the call.",
+        "This covers any unquoted `~` in the command (at a word start, mid-word, or after `=` or `:`), a `workdir` starting with `~`, and a `search_files` `path` starting with `~`.",
+        "A quoted or escaped `~` is literal text to Bash and stays an ordinary name.",
+        "`$`, `` ` ``, subshells `()`, brace expansions `{}`, any unquoted `~`, a `workdir` or `search_files` `path` starting with `~` (the classifier never expands `~`, so a `~` word skips the call;"
+    ],
+    "docs/DEVELOPMENT.md": [
+        "The classifier never expands `~`: Bash expands it from the terminal's own `HOME`, and the host passes a tool middleware no environment (every `run_tool_execution_middleware` caller sends identity fields only), so the gateway's process `HOME` would be a guess.",
+        "Any unquoted `~` therefore raises, a superset of the word-start and assignment positions Bash expands, and `_terminal_workdir` and `_search_files_path` refuse a `workdir` or `path` starting with `~` the same way;",
+        "a `~` word skips the call.",
+        "Rejects `()`, `$`, `` ` ``, `{}`, `\\r`, `~`, unquoted `*?[]` outside `--include=`, numeric input FDs (`0<`), and unsupported redirections (`<`, `>`)."
+    ],
+    "docs/DESIGN-CONTRACT.md": [
+        "It never expands `~`, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`)."
+    ]
+}
+
+
+def _tilde_sentences(text):
+    sentences, fence = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if fence or "~" not in line:
+            continue
+        sentences += [part for part in re.split(r"(?<=[.;])\s+", line.strip()) if "~" in part]
+    return sentences
 
 
 def test_docs_state_that_tilde_skips_the_call():
     # The plugin never sees the terminal's HOME, so no document may promise a tilde expansion.
-    # (The `codegraph` tool's own `repo`/`path` arguments are a separate surface.)
-    for name in ("README.md", "docs/USAGE.md", "docs/DEVELOPMENT.md", "docs/DESIGN-CONTRACT.md"):
+    # (The `codegraph` tool's own `repo`/`path` arguments are a separate surface, so the rule
+    # is checked in the section describing the search classifier, not anywhere in the file.)
+    sections = {
+        "README.md": ("\n## Search nudge\n", "\n## "),
+        "docs/USAGE.md": ("\n### Accepted grammar\n", "\n### "),
+        "docs/DEVELOPMENT.md": ("\n## Static shell inspection and path resolution\n", "\n## "),
+        "docs/DESIGN-CONTRACT.md": ("\n5. Static shell inspection ", "\n6. "),
+    }
+    for name, (start, end) in sections.items():
         text = (REPO_ROOT / name).read_text(encoding="utf-8")
-        assert _TILDE_RULE in text, f"{name} must state that the classifier {_TILDE_RULE}"
+        assert text.count(start) == 1, f"{name} lost its {start.strip()!r} section"
+        section = text.split(start, 1)[1].split(end, 1)[0]
+        assert _TILDE_RULE in section and _TILDE_SKIP in section, \
+            f"{name} must state in {start.strip()!r} that the classifier {_TILDE_RULE} and that {_TILDE_SKIP}"
+        assert _tilde_sentences(text) == _TILDE_SENTENCES[name], f"{name}: a sentence about `~` changed"
         norm = _normalize(text)
         for stale in ("canonical-home", "canonical home", "call environment's home", "call-environment home",
                       "~/ expansion"):
