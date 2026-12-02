@@ -263,13 +263,21 @@ def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
         body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
         cells = re.split(r"(?<!\\)\|", body)
         assert len(cells) == 3, f"tier table line {line!r} must have exactly three cells"
-    # No other rendered table row, paragraph or list item may present a tier.
+    # No other rendered table row, paragraph or list item may define a tier. Copy/paste and bad
+    # merges add ordinary rows (`| `T2` | stale |`), paragraphs (`T2: stale`) and bullets
+    # (`- **T2**: stale`) that a renderer happily displays; only the live table may carry them.
+    def _visible_cell(cell):
+        return cell.replace("`", "").replace("**", "").strip()
+
     for path, kind, data in blocks:
         if kind == "table" and data is not table:
-            assert not any(re.fullmatch(r"T[1-9]", row[0].strip()) for row in data["rows"] if row), path
+            assert not any(re.fullmatch(r"T[1-9]", _visible_cell(row[0])) for row in data["rows"] if row), path
         elif kind in ("para", "item"):
             text = data if kind == "para" else data[1]
             assert not re.search(r"(?m)^\|?\s*T[1-9]\s*\|", text), f"a tier row renders as text under {path}"
+            bare = text.replace("`", "")
+            assert not re.search(r"(?m)^\s*(?:\*\*)?T[1-9](?:\*\*)?\s*(?::|\||—)\s", bare), \
+                f"a tier definition renders as text under {path}"
 
 
 def test_usage_quotes_the_live_hint_at_its_emission_point(load_plugin):
@@ -414,6 +422,42 @@ def test_usage_exclusions_keep_passive_touches_out_of_the_skipped_class():
         assert any(touch in item for item in passive), f"{touch} is missing from the no-symbol-tier class"
     loose = [data for path, kind, data in blocks if path == _EXCLUSIONS and kind == "item"]
     assert loose == [], "every exclusion must sit under Skipped calls or No symbol tier"
+
+
+# The bold lead label of every Skipped calls bullet, and one identifying substring per No symbol
+# tier bullet. Every exclusion's class is pinned: a moved bullet (copy/paste, bad merge) must
+# change this pin, so the guide cannot quietly reclassify what the plugin does.
+_SKIPPED_LEADS = (
+    "Remote, dynamic, or malformed syntax",
+    "Unsupported redirections and pipelines",
+    "Ambiguous or restricted paths",
+    "Terminal non-symbol searches",
+    "Config vetoes",
+    "Non-Git targets",
+)
+_PASSIVE_KEYS = (
+    "`search_files` with a text pattern",
+    "Static terminal reads",
+    "Unindexed Git repositories",
+)
+
+
+def test_usage_exclusion_classes_are_pinned_for_every_bullet():
+    blocks = _rendered("docs/USAGE.md")
+    skipped, passive = _exclusion_items(blocks, "Skipped calls"), _exclusion_items(blocks, "No symbol tier")
+    leads = [m.group(1) if (m := re.match(r"\*\*(.+?):\*\*", item)) else None for item in skipped]
+    assert None not in leads, "a Skipped calls bullet lost its bold lead label"
+    assert sorted(leads) == sorted(_SKIPPED_LEADS), f"Skipped calls bullets changed: {leads}"
+    assert len(passive) == len(_PASSIVE_KEYS), f"No symbol tier has {len(passive)} items"
+    for key in _PASSIVE_KEYS:
+        assert any(key in item for item in passive), f"passive touch missing from No symbol tier: {key}"
+        assert not any(key in item for item in skipped), f"passive touch moved into Skipped calls: {key}"
+    for lead in _SKIPPED_LEADS:
+        assert not any(lead in item for item in passive), f"skipped exclusion moved into the passive class: {lead}"
+    stray = [data[1] for path, kind, data in blocks
+             if kind == "item" and path[:len(_EXCLUSIONS)] == _EXCLUSIONS
+             and path not in (_EXCLUSIONS + ("Skipped calls",), _EXCLUSIONS + ("No symbol tier",))]
+    assert stray == [], f"exclusion items under an unexpected subsection: {stray}"
 
 
 def test_development_routing_paragraph_allows_identifier_alternations():
