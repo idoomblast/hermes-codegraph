@@ -264,19 +264,22 @@ def test_usage_tier_table_is_exactly_the_live_wording(load_plugin):
         cells = re.split(r"(?<!\\)\|", body)
         assert len(cells) == 3, f"tier table line {line!r} must have exactly three cells"
     # No other rendered table row, paragraph or list item may define a tier. Copy/paste and bad
-    # merges add ordinary rows (`| `T2` | stale |`), paragraphs (`T2: stale`) and bullets
-    # (`- **T2**: stale`) that a renderer happily displays; only the live table may carry them.
-    def _visible_cell(cell):
-        return cell.replace("`", "").replace("**", "").strip()
+    # merges add ordinary rows (`| `T2` | stale |`, or a `Tier` column after a timing column),
+    # paragraphs (`T2:` / `**T2:**`) and bullets (`- **T2**: stale`) that a renderer happily
+    # displays; only the live table may carry them. Incidental references (`... when T2 fires`)
+    # stay allowed: only a label-led definition form is rejected.
+    def _visible(cell):
+        return cell.replace("`", "").replace("*", "").strip()
 
     for path, kind, data in blocks:
         if kind == "table" and data is not table:
-            assert not any(re.fullmatch(r"T[1-9]", _visible_cell(row[0])) for row in data["rows"] if row), path
+            assert not any(re.fullmatch(r"T[1-9]", _visible(cell))
+                           for row in data["rows"] if row for cell in row), path
         elif kind in ("para", "item"):
             text = data if kind == "para" else data[1]
             assert not re.search(r"(?m)^\|?\s*T[1-9]\s*\|", text), f"a tier row renders as text under {path}"
-            bare = text.replace("`", "")
-            assert not re.search(r"(?m)^\s*(?:\*\*)?T[1-9](?:\*\*)?\s*(?::|\||—)\s", bare), \
+            bare = text.replace("`", "").replace("*", "")
+            assert not re.search(r"(?m)^\s*T[1-9]\s*(?::|\||—)\s", bare), \
                 f"a tier definition renders as text under {path}"
 
 
@@ -306,8 +309,20 @@ def test_usage_quotes_the_live_hint_at_its_emission_point(load_plugin):
     assert nudge._READ_HINT == nudge._INDEXED_HINT + documented_suffix, \
         "the live shell-read hint must be the documented indexed hint plus the documented suffix"
     # Each live string is shown exactly once: no stale primary beside a live aside, no fenced copy.
+    # Count the DISPLAYED advisory and suffix (whatever Markdown quoting a copy uses: code span,
+    # bold, or bare text), not one exact spelling — an unquoted "for reference" copy must fail too.
     usage = (REPO_ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    assert usage.count(emitted) == 1 and usage.count(f'`"{documented_suffix}"`') == 1
+    shown = usage.replace("`", "").replace("*", "")
+    # The document spells the newline literally inside the quoted hint (`...\n...`), so the
+    # needle does too; `*` is stripped from the needle for the same reason as from `shown`.
+    needle = (heading + "\\n" + advisory).replace("*", "")
+    assert shown.count(needle) == 1, "the indexed hint renders more than once"
+    # The suffix is counted over rendered prose only: the fenced startup-prompt example in the
+    # hint section shows the same sentence on a different surface (index-hint, not middleware).
+    prose = "\n".join(data if kind == "para" else data[1] for _, kind, data in blocks
+                      if kind in ("para", "item"))
+    assert prose.replace("`", "").replace("*", "").count(documented_suffix) == 1, \
+        "the documented shell-read suffix renders more than once in prose"
 
 
 _TILDE_RULE = "never expands `~`"
@@ -377,6 +392,17 @@ def _classifier_section(name):
     return section
 
 
+# The local-process `TERMINAL_CWD` exception must live IN the classifier prose of its owning
+# section (or the design-contract test item), not merely somewhere in the document: a bare
+# `TERMINAL_CWD` reference beside a relocated exception must fail.
+_CWD_EXCEPTION = {
+    "README.md": "expands its `~` in the gateway process",
+    "docs/USAGE.md": "expands its `~` with `os.path.expanduser`",
+    "docs/DEVELOPMENT.md": "expanded from the process `HOME`",
+    "docs/DESIGN-CONTRACT.md": "expands from the process `HOME`",
+}
+
+
 def test_docs_state_that_tilde_skips_the_call():
     # The plugin never sees the terminal's HOME, so no document may promise a tilde expansion.
     # (The `codegraph` tool's own `repo`/`path` arguments are a separate surface, so the rule
@@ -385,6 +411,8 @@ def test_docs_state_that_tilde_skips_the_call():
         section = _classifier_section(name)
         for phrase in (_TILDE_RULE, _TILDE_SKIP, "`TERMINAL_CWD`"):
             assert phrase in section, f"{name} must state {phrase!r} where it describes the classifier"
+        assert _CWD_EXCEPTION[name].replace("`", "") in section.replace("`", ""), \
+            f"{name} moved the local-process `TERMINAL_CWD` exception out of its classifier section"
         text = (REPO_ROOT / name).read_text(encoding="utf-8")
         assert _tilde_sentences(text) == _TILDE_SENTENCES[name], f"{name}: a sentence about `~` changed"
         norm = _normalize(text)
@@ -454,6 +482,10 @@ def test_usage_exclusion_classes_are_pinned_for_every_bullet():
         assert not any(key in item for item in skipped), f"passive touch moved into Skipped calls: {key}"
     for lead in _SKIPPED_LEADS:
         assert not any(lead in item for item in passive), f"skipped exclusion moved into the passive class: {lead}"
+    # Clause ownership, not just bullet labels: a veto can ride into a passive bullet without the
+    # bullet's label changing. The config vetoes must stay skipped-only.
+    for veto in ("config word in any looked-up name", "config/text file name"):
+        assert not any(veto in item for item in passive), f"skipped-call veto moved into the passive class: {veto}"
     stray = [data[1] for path, kind, data in blocks
              if kind == "item" and path[:len(_EXCLUSIONS)] == _EXCLUSIONS
              and path not in (_EXCLUSIONS + ("Skipped calls",), _EXCLUSIONS + ("No symbol tier",))]
