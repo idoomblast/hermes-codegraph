@@ -11,9 +11,10 @@ from .nudge import (
 from .paths import RepoStatus, inspect_repo
 
 INDEX_HINT = (
+    "# Exploring Codebase (MANDATORY)\n"
     "This repo has a CodeGraph index.\n"
-    "For symbol, definition, caller, callee or impact questions in this repo, call codegraph "
-    "(query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.\n"
+    "**You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, "
+    "or rg for symbol, definition, caller, callee or impact questions in this repo.\n"
     "Use read_file for full-file context.\n"
     "Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph "
     "returns nothing."

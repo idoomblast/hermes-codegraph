@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 T1 = (
-    "This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "This repo is indexed. **You must** call codegraph (query/explore/callers) BEFORE search_files or grep "
     "for code symbols."
 )
 T2 = (
@@ -16,7 +16,7 @@ T2 = (
     "search_files or grep for code symbols."
 )
 T3 = (
-    "Stop using search_files or rg for code symbols here: **You Must** call codegraph "
+    "Stop using search_files or rg for code symbols here: **You must** call codegraph "
     "(query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after "
     "codegraph returns nothing."
 )
@@ -95,7 +95,7 @@ def test_passive_seen_state_is_bounded_atomic_and_not_reset(load_plugin, tmp_pat
     db = repo / ".codegraph" / "codegraph.db"
     db.parent.mkdir()
     db.touch()
-    assert render(info, advisory_state=state).startswith("This repo has a CodeGraph index.")
+    assert render(info, advisory_state=state).startswith("# Exploring Codebase (MANDATORY)\nThis repo has a CodeGraph index.")
     assert state.seen("observed_startup", a)
 
     kind = "indexed_passive"

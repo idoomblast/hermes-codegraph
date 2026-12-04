@@ -129,8 +129,9 @@ Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `binary_missi
 A new session whose startup working directory contains `.codegraph/codegraph.db` receives a short prompt hint (`codegraph.index-hint`):
 
 ```text
+# Exploring Codebase (MANDATORY)
 This repo has a CodeGraph index.
-For symbol, definition, caller, callee or impact questions in this repo, call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.
+**You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg for symbol, definition, caller, callee or impact questions in this repo.
 Use read_file for full-file context.
 Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing.
 ```

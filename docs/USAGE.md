@@ -101,8 +101,9 @@ The startup section is rendered from the session's logical working directory:
 - **Indexed cwd anywhere in the tree:** the section resolves the session cwd with the same `inspect_repo` walk-up the tool path uses, climbing to the first `<repo>/.codegraph/codegraph.db` marker and stopping at a `.git` boundary. The repo root and any subdirectory of it (`apps/web`, a nested package) all count as that repository. When indexed, the section emits:
 
   ```text
+  # Exploring Codebase (MANDATORY)
   This repo has a CodeGraph index.
-  For symbol, definition, caller, callee or impact questions in this repo, call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.
+  **You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, or rg for symbol, definition, caller, callee or impact questions in this repo.
   Use read_file for full-file context.
   Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing.
   ```
@@ -122,7 +123,7 @@ When a session touches a repository via `read_file`, `search_files`, or a qualif
 ### Lazy cross-repo discovery vs unindexed Git status
 
 - **Indexed cross-repo touch (`_codegraph_hint`):**
-  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"# Exploring Codebase (MANDATORY)\nThis repo has a CodeGraph index. **You Must** Call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep or rg for code symbols; text search is for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing."` (a heading line, then the advisory) once per `(session_id, canonical_repo)`.
+  - On `read_file`, `search_files`, or a terminal search outside the session's startup root (and unseen in `observed_startup`), the plugin emits `"# Exploring Codebase (MANDATORY)\nThis repo has a CodeGraph index. **You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep or rg for code symbols; text search is for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing."` (a heading line, then the advisory) once per `(session_id, canonical_repo)`.
   - On a qualifying terminal read (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`), including inside an indexed startup root, the plugin emits the same indexed hint plus `" Use read_file for full-file context."` once per `(session_id, canonical_repo)`.
   - Indexed `_codegraph_hint` requires `codegraph` on `PATH` and does not spend a `_CAP = 3` symbol tier.
 - **Unindexed Git status notice (`_codegraph_hint`):**
@@ -195,9 +196,9 @@ The symbol nudge policy is tracked per `(session_id, canonical_repo)`:
 
 | Tier | When | Text |
 | --- | --- | --- |
-| T1 | First qualifying search after a reset | `This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep for code symbols.` |
+| T1 | First qualifying search after a reset | `This repo is indexed. **You must** call codegraph (query/explore/callers) BEFORE search_files or grep for code symbols.` |
 | T2 | Second consecutive qualifying search | `Still searching by text: **You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files or grep for code symbols.` |
-| T3 | Third consecutive qualifying search | `Stop using search_files or rg for code symbols here: **You Must** call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing.` |
+| T3 | Third consecutive qualifying search | `Stop using search_files or rg for code symbols here: **You must** call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing.` |
 
 After the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
 

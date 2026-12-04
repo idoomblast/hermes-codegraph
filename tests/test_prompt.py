@@ -6,9 +6,10 @@ from types import MappingProxyType, ModuleType, SimpleNamespace
 import pytest
 
 HINT_LINES = [
+    "# Exploring Codebase (MANDATORY)",
     "This repo has a CodeGraph index.",
-    "For symbol, definition, caller, callee or impact questions in this repo, call codegraph "
-    "(query/explore/callers/callees/impact) BEFORE search_files, grep, or rg.",
+    "**You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files, grep, "
+    "or rg for symbol, definition, caller, callee or impact questions in this repo.",
     "Use read_file for full-file context.",
     "Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph "
     "returns nothing.",
@@ -31,7 +32,7 @@ def session_info(cwd):
     })
 
 
-def test_indexed_session_cwd_renders_four_lines_under_400_chars(load_plugin, tmp_path):
+def test_indexed_session_cwd_renders_five_lines_under_400_chars(load_plugin, tmp_path):
     repo = mark_indexed(tmp_path / "repo")
     render = load_plugin("prompt").render_index_hint
     info = session_info(str(repo))
@@ -40,7 +41,7 @@ def test_indexed_session_cwd_renders_four_lines_under_400_chars(load_plugin, tmp
     hint = render(info)
 
     assert hint.splitlines() == HINT_LINES
-    assert hint.count("\n") == 3
+    assert hint.count("\n") == 4
     assert len(hint) < 400
     assert str(repo) not in hint
     assert "prompt-profile" not in hint

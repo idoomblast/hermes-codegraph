@@ -23,14 +23,14 @@ HINT_FIELD = "_codegraph_hint"
 
 _INDEXED_HINT = (
     "# Exploring Codebase (MANDATORY)\n"
-    "This repo has a CodeGraph index. **You Must** Call codegraph (query/explore/callers/callees/impact) "
+    "This repo has a CodeGraph index. **You must** call codegraph (query/explore/callers/callees/impact) "
     "BEFORE search_files, grep or rg for code symbols; text search is for non-code files "
     "(*.md, *.yaml, *.json) or after codegraph returns nothing."
 )
 _READ_HINT = _INDEXED_HINT + " Use read_file for full-file context."
 
 T1 = (
-    "This repo is indexed. **You Must** call codegraph (query/explore/callers) BEFORE search_files or grep "
+    "This repo is indexed. **You must** call codegraph (query/explore/callers) BEFORE search_files or grep "
     "for code symbols."
 )
 T2 = (
@@ -38,7 +38,7 @@ T2 = (
     "search_files or grep for code symbols."
 )
 T3 = (
-    "Stop using search_files or rg for code symbols here: **You Must** call codegraph "
+    "Stop using search_files or rg for code symbols here: **You must** call codegraph "
     "(query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after "
     "codegraph returns nothing."
 )
