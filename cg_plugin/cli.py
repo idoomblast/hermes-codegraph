@@ -14,7 +14,6 @@ from .paths import (
     declared_session_cwd,
     exclude_index,
     find_git_root,
-    find_indexed_repo,
     index_plan,
     inspect_repo,
     resolve_tool_cwd,
@@ -101,9 +100,11 @@ _WRITER_MODES = frozenset({"init", "sync"})
 def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
     cwd = resolve_tool_cwd(terminal_cwd, repo, path, getcwd, session_cwd)
     if mode == "sync":
-        cwd = find_indexed_repo(cwd)
-        if cwd is None:
+        status = inspect_repo(cwd)
+        if status is None or not status.indexed:
+            _refuse_unusable_index(status)
             raise _Refusal("not_indexed", "No local CodeGraph index found for sync")
+        cwd = status.root
     elif mode == "init":
         # Only a Git repository is indexed, and always at its root: a scratch
         # directory or the home directory would get an index nobody asked for.
@@ -121,6 +122,7 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
         # repository's index. Stop at the same boundary the startup notice uses.
         status = inspect_repo(cwd)
         if status is not None and not status.indexed:
+            _refuse_unusable_index(status)
             raise _Refusal("not_indexed", f"{status.root} has no CodeGraph index yet; call codegraph with "
                                           f"mode=init once, then retry")
     if mode in _SCOPE_MODES:
@@ -151,6 +153,18 @@ _ALREADY_INDEXED = ("{root} is already indexed; use codegraph (query/explore/cal
 # codegraph phones home (telemetry, update check) unless told not to; the
 # plugin is local-only, so every child gets the documented opt-outs.
 _OFFLINE_ENV = {"DO_NOT_TRACK": "1", "CODEGRAPH_TELEMETRY": "0", "CODEGRAPH_NO_UPDATE_CHECK": "1"}
+
+
+def _refuse_unusable_index(status):
+    """Name a linked or special ``.codegraph`` at the Git boundary instead of calling it "no index"."""
+    if status is None:
+        return
+    try:
+        index_plan(status.root)
+    except IndexLocationError as exc:
+        raise _Refusal("unsafe_index_location", str(exc)) from None
+    except OSError:
+        pass
 
 
 def _is_home(root):

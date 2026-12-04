@@ -91,7 +91,7 @@ Error codes:
 | `not_a_git_repo` | `init` was called outside any Git repository. |
 | `home_directory` | The Git root `init` found is the home directory (a dotfiles repository); init the project repository instead. |
 | `busy` | Another `init` or `sync` of the same repository (any profile, any process) is running. Retry when it finishes. |
-| `unsafe_index_location` | `.codegraph` is not a real directory, an entry inside it is a link or special file, or `CODEGRAPH_DIR` names another directory. |
+| `unsafe_index_location` | `.codegraph` is not a real directory, an entry inside it is a link or special file, or `CODEGRAPH_DIR` names another directory. Read modes and `sync` return it too when the Git repository's own `.codegraph` is a link, instead of following it. |
 | `binary_missing` | `codegraph` is not on `PATH`. |
 | `timeout` | The CLI exceeded the mode timeout. |
 | `nonzero_exit` | The CLI exited unsuccessfully. The error includes `returncode`. |

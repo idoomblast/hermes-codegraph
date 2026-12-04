@@ -58,7 +58,26 @@ def resolve_tool_cwd(terminal_cwd, repo, path, getcwd, session_cwd=None):
 
 
 def has_index(directory):
-    return (Path(directory) / ".codegraph" / "codegraph.db").is_file()
+    """A real ``.codegraph`` directory holding a regular ``codegraph.db``; links never count.
+
+    A tracked ``.codegraph -> ../../.codegraph`` survives ``git clone``: counting
+    it would make a nested repository answer from (and write to) its parent's
+    index. Unreadable entries are "no index", never an error.
+    """
+    location = Path(directory) / ".codegraph"
+    try:
+        return (stat.S_ISDIR(os.lstat(location).st_mode)
+                and stat.S_ISREG(os.lstat(location / "codegraph.db").st_mode))
+    except OSError:
+        return False
+
+
+def _is_git_marker(git):
+    try:
+        mode = os.stat(git).st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode)
 
 
 def inspect_repo(anchor):
@@ -68,8 +87,7 @@ def inspect_repo(anchor):
     while directory != directory.parent:
         if has_index(directory):
             return RepoStatus(directory, True)
-        git = directory / ".git"
-        if git.is_file() or git.is_dir():
+        if _is_git_marker(directory / ".git"):
             return RepoStatus(directory, False)
         directory = directory.parent
     return None
@@ -102,7 +120,7 @@ def find_git_root(anchor):
 
 _EXCLUDE_LINE = ".codegraph/"
 # Rules that already keep the index out of `git status`.
-_EQUIVALENT_RULES = {".codegraph", ".codegraph/", "/.codegraph", "/.codegraph/"}
+_EQUIVALENT_RULES = {b".codegraph", b".codegraph/", b"/.codegraph", b"/.codegraph/"}
 _EXCLUDE_MAX_BYTES = 1024 * 1024
 
 
@@ -190,8 +208,7 @@ def _append_exclude(info):
         current = b"".join(chunks)
         if len(current) > _EXCLUDE_MAX_BYTES:
             return
-        lines = current.decode("utf-8").splitlines()
-        if any(_git_pattern(line) in _EQUIVALENT_RULES for line in lines):
+        if any(_git_pattern(line) in _EQUIVALENT_RULES for line in _git_lines(current)):
             return
         separator = b"" if not current or current.endswith(b"\n") else b"\n"
         os.write(descriptor, separator + _EXCLUDE_LINE.encode() + b"\n")
@@ -199,13 +216,26 @@ def _append_exclude(info):
         os.close(descriptor)
 
 
+def _git_lines(content):
+    """Exclude lines as Git splits them: bytes, ``\n`` only, a leading UTF-8 BOM and a final ``\r`` dropped.
+
+    Python's ``str.splitlines`` also breaks on ``\v``, ``\f``, ``\x1c``-``\x1e``
+    and U+2028, which Git keeps inside the line, and decoding rejects the
+    non-UTF-8 bytes Git accepts.
+    """
+    if content.startswith(b"\xef\xbb\xbf"):
+        content = content[3:]
+    for line in content.split(b"\n"):
+        yield line[:-1] if line.endswith(b"\r") else line
+
+
 def _git_pattern(line):
     """The pattern Git reads from an exclude line: trailing unescaped spaces dropped, nothing else.
 
-    Git keeps leading whitespace and trailing tabs, so ``" .codegraph/"`` or
-    ``".codegraph/\t"`` is a different pattern that ignores nothing here.
+    Git keeps leading whitespace and trailing tabs, so ``b" .codegraph/"`` or
+    ``b".codegraph/\t"`` is a different pattern that ignores nothing here.
     """
-    return line.rstrip(" ")
+    return line.rstrip(b" ")
 
 
 def _lock_file(descriptor):

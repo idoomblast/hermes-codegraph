@@ -32,7 +32,7 @@ Success criteria:
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
 - Working directory: an explicit `repo` first, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd. `TERMINAL_CWD` is process-global and a gateway keeps it at its launch directory, so the session-scoped value must outrank it or a session working elsewhere inspects the wrong tree.
 - Per-call timeout: 600 seconds for `init`, 30 seconds for `explore`, 10 seconds otherwise.
-- Read modes never answer from another repository's index: a Git repository without its own index returns `not_indexed` before the CLI starts.
+- Read modes never answer from another repository's index: a Git repository without its own index returns `not_indexed` before the CLI starts, and a linked `.codegraph` is never treated as an index.
 - `init` refuses a directory outside any Git repository with the structured error `not_a_git_repo` and a Git root equal to `$HOME` with `home_directory`, and never rebuilds: on an indexed root it launches nothing and returns `already_indexed`. `init` and `sync` hold an exclusive lock on the repository directory itself, shared by every process and profile, and return `busy` instead of overlapping each other; both return `unsafe_index_location` for an index location that is a link, contains a link or special file, or is redirected by `CODEGRAPH_DIR`. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 

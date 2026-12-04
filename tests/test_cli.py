@@ -984,3 +984,79 @@ def test_init_refuses_a_home_directory_kept_in_git(cli, tmp_path, monkeypatch):
     (project / ".git").mkdir(parents=True)
     _init_ok(handler, project)
     assert calls[0][0][1:] == ["init", "--", str(project)]
+
+
+# --- gate round 6 (timed out; findings salvaged from its probes) ---
+
+
+@pytest.mark.parametrize("mode, fields", READ_MODES)
+def test_a_linked_index_never_makes_a_nested_repo_look_indexed(cli, tmp_path, mode, fields):
+    # A tracked `.codegraph -> ../../.codegraph` survives `git clone`; following
+    # it would answer (and write) through the parent's index.
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    child = tmp_path / "vendor" / "evil"
+    (child / ".git").mkdir(parents=True)
+    (child / ".codegraph").symlink_to(tmp_path / ".codegraph")
+    result = json.loads(handler()({"mode": mode, "repo": str(child), **fields}))
+    assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+def test_a_linked_database_file_is_not_an_index_either(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    child = tmp_path / "vendor" / "evil"
+    (child / ".git").mkdir(parents=True)
+    (child / ".codegraph").mkdir()
+    (child / ".codegraph" / "codegraph.db").symlink_to(tmp_path / ".codegraph" / "codegraph.db")
+    result = json.loads(handler()({"mode": "query", "query": "f", "repo": str(child)}))
+    assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+def test_an_unreadable_index_directory_outside_git_still_reaches_the_cli(cli, tmp_path):
+    # Behaviour before round 6: no Git anywhere, so the CLI decides. A
+    # permission error while probing must not turn into invalid_cwd.
+    _, handler, calls, _, _ = cli
+    site = tmp_path / "ws" / "site"
+    site.mkdir(parents=True)
+    locked = tmp_path / "ws" / ".codegraph"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK | os.X_OK):
+            pytest.skip("running with privileges that ignore directory permissions")
+        assert json.loads(handler()({"mode": "query", "query": "f", "repo": str(site)}))["ok"] and calls
+    finally:
+        locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("content, already", [
+    (b"# caf\xe9 rules\n", False),                # not UTF-8: Git reads bytes, so must the plugin
+    (b"foo\x0b.codegraph/\n", False),             # \x0b is not a line break for Git
+    (b"foo\x0c.codegraph/\n", False),
+    (b"foo\x1c.codegraph/\n", False),
+    (b"foo\xe2\x80\xa8.codegraph/\n", False),    # U+2028 neither
+    (b".codegraph/\r \n", False),                 # CR before trailing spaces: a different pattern
+    (b".codegraph/\r\r\n", False),                # Git drops one CR, not every CR
+    (b".codegraph/\r\n", True),                   # CRLF line: already the rule
+    (b".codegraph/ \r\n", True),
+    (b"\xef\xbb\xbf.codegraph/\n", True),         # leading BOM: already the rule
+    (b"# caf\xe9\n.codegraph/", True),             # non-UTF-8 elsewhere, rule present, no final newline
+])
+def test_exclude_lines_are_read_as_git_reads_them(cli, tmp_path, content, already):
+    # Whatever the file held, afterwards Git itself must ignore the index, and
+    # the rule is appended only when Git did not already read one.
+    _, handler, _, _, _ = cli
+    root = tmp_path / "repo"
+    if subprocess.run(["git", "init", "-q", str(root)]).returncode != 0:
+        pytest.skip("git not available")
+    exclude = root / ".git" / "info" / "exclude"
+    exclude.write_bytes(content)
+    _init_ok(handler, root)
+    (root / ".codegraph").mkdir(exist_ok=True)
+    (root / ".codegraph" / "codegraph.db").touch()
+    check = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", ".codegraph/codegraph.db"])
+    assert check.returncode == 0
+    after = exclude.read_bytes()
+    assert after.startswith(content)
+    assert (after == content) is already
