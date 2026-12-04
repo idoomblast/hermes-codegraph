@@ -8,6 +8,8 @@ import time
 
 import pytest
 
+OFFLINE = {"DO_NOT_TRACK": "1", "CODEGRAPH_TELEMETRY": "0", "CODEGRAPH_NO_UPDATE_CHECK": "1"}
+
 MODES = ["query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status", "init"]
 BIN = "/fake/bin/codegraph"
 
@@ -63,6 +65,9 @@ def test_handler_dispatches_all_modes(cli, tmp_path, mode, fields, suffix, timeo
     assert json.loads(result) == {"ok": True, "mode": mode, "output": "fake output", "truncated": False}
     symbols = {"R": tmp_path, "D": src, "F": source, "G": src / "g.py"}
     assert lookups == ["codegraph"]
+    [(argv, kwargs)] = calls
+    env = kwargs.pop("env")
+    assert {k: env.get(k) for k in OFFLINE} == OFFLINE
     assert calls == [([BIN, mode, *(str(symbols.get(arg, arg)) for arg in suffix)], {
         "cwd": str(src if suffix[1] == "D" else tmp_path), "timeout": timeout,
         "shell": False, "stdin": subprocess.DEVNULL, "capture_output": True,
@@ -422,20 +427,7 @@ def test_init_refuses_a_directory_outside_any_git_repository(cli, tmp_path):
     assert not calls and not lookups
 
 
-def test_init_on_an_indexed_repo_rebuilds_it_with_index(cli, tmp_path):
-    # codegraph 1.5.0 `init` is a no-op ("Already initialized") on a root that
-    # holds a database, even a corrupt or truncated one; `index` rebuilds it.
-    _, handler, calls, _, _ = cli
-    (tmp_path / ".git").mkdir()
-    (tmp_path / ".codegraph").mkdir()
-    (tmp_path / ".codegraph" / "codegraph.db").write_text("not a database")
-    sub = tmp_path / "src"
-    sub.mkdir()
-    result = json.loads(handler()({"mode": "init", "repo": str(sub)}))
-    assert result["ok"] and result["mode"] == "init"
-    [(argv, kwargs)] = calls
-    assert argv == [BIN, "index", "--", str(tmp_path)]
-    assert kwargs["cwd"] == str(tmp_path) and kwargs["timeout"] == 600 and kwargs["shell"] is False
+
 
 
 def test_a_stray_index_below_the_root_does_not_stop_the_walk(cli, tmp_path):
@@ -505,25 +497,6 @@ def test_a_second_init_on_the_same_root_is_refused_while_the_first_runs(cli, tmp
         worker.join(10)
     assert first["ok"]
     assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"], "lock was not released"
-
-
-def test_init_waits_out_a_live_codegraph_lock(cli, tmp_path):
-    # A CLI run outside the plugin (a shell, a git hook, `sync`) holds
-    # .codegraph/codegraph.lock while it writes; rebuilding then would delete
-    # the database under it.
-    _, handler, calls, lookups, _ = cli
-    (tmp_path / ".git").mkdir()
-    index = tmp_path / ".codegraph"
-    index.mkdir()
-    (index / "codegraph.db").write_text("x")
-    lock = index / "codegraph.lock"
-    lock.write_text(str(os.getpid()))
-    result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
-    assert result["error"]["code"] == "busy" and not calls and not lookups
-    stale = time.time() - 600
-    os.utime(lock, (stale, stale))
-    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
-    assert calls[0][0][1] == "index"
 
 
 @pytest.mark.parametrize("shape", ["symlink-with-db", "symlink-without-db", "file", "db-symlink"])
@@ -634,6 +607,10 @@ def _hold_while(handler_factory, mode, root, inner):
 
 def _indexed(root):
     (root / ".git").mkdir()
+    _indexed_marker(root)
+
+
+def _indexed_marker(root):
     (root / ".codegraph").mkdir()
     (root / ".codegraph" / "codegraph.db").write_text("x")
 
@@ -643,8 +620,7 @@ def test_profiles_with_different_tmpdirs_share_the_init_lock(cli, tmp_path, monk
     # keyed on the temp directory lets two profiles rebuild one index at once.
     _, handler, calls, _, _ = cli
     repo = tmp_path / "repo"
-    repo.mkdir()
-    _indexed(repo)
+    (repo / ".git").mkdir(parents=True)
     monkeypatch.setenv("TMPDIR", str(tmp_path / "profile-a"))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "profile-a"))
 
@@ -681,12 +657,17 @@ def test_the_lock_is_the_root_directory_itself_across_processes(cli, tmp_path):
 
 @pytest.mark.parametrize("first, second", [("sync", "init"), ("init", "sync")])
 def test_sync_and_init_never_overlap_on_one_root(cli, tmp_path, first, second):
+    # sync needs an index to resolve its root, init launches only without a
+    # database: the stray `.codegraph/` (no DB) lets both launch on one root.
     _, handler, _, _, _ = cli
-    _indexed(tmp_path)
+    (tmp_path / ".git").mkdir()
+    if first == "sync":
+        _indexed_marker(tmp_path)
     result, earlier, seen = _hold_while(
         handler, first, tmp_path, lambda: json.loads(handler()({"mode": second, "repo": str(tmp_path)})))
-    assert result["error"]["code"] == "busy" and earlier["ok"] and len(seen) == 1
-    assert json.loads(handler()({"mode": second, "repo": str(tmp_path)}))["ok"]
+    assert result["error"]["code"] in ("busy", "not_indexed") and earlier["ok"] and len(seen) == 1
+    if first == "sync":
+        assert result["error"]["code"] == "busy"
 
 
 def test_read_only_modes_do_not_wait_for_a_writer(cli, tmp_path):
@@ -720,12 +701,15 @@ def test_a_link_or_special_file_inside_the_index_directory_is_refused(cli, tmp_p
 
 
 def test_plain_files_and_directories_inside_the_index_are_fine(cli, tmp_path):
+    # A stray index directory without a database (an interrupted init) is
+    # still built into.
     _, handler, calls, _, _ = cli
-    _indexed(tmp_path)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".codegraph").mkdir()
     (tmp_path / ".codegraph" / ".gitignore").write_text("*\n!.gitignore\n")
     (tmp_path / ".codegraph" / "cache").mkdir()
     _init_ok(handler, tmp_path)
-    assert calls[0][0][1] == "index"
+    assert calls[0][0][1:] == ["init", "--", str(tmp_path)]
 
 
 @pytest.mark.parametrize("value, ok", [(None, True), (".codegraph", True), (".codegraph-alt", False),
@@ -759,3 +743,93 @@ def test_a_private_gitdir_without_head_is_not_followed_to_its_commondir(cli, tmp
 def test_the_plugin_imports_without_fcntl(load_plugin, monkeypatch):
     monkeypatch.setitem(sys.modules, "fcntl", None)
     assert load_plugin("cli").make_handler
+
+
+# --- gate round 4: init never rebuilds, the CLI never phones home ---
+
+
+@pytest.mark.parametrize("db", ["healthy", "corrupt", "empty"])
+def test_init_on_an_indexed_repo_never_launches_the_cli(cli, tmp_path, db):
+    # `codegraph index` deletes the database before it takes codegraph's own
+    # lock, so the plugin never rebuilds; a damaged index is the CLI's job.
+    _, handler, calls, lookups, _ = cli
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".codegraph").mkdir()
+    database = tmp_path / ".codegraph" / "codegraph.db"
+    database.write_bytes({"healthy": b"SQLite format 3\0", "corrupt": b"not a database", "empty": b""}[db])
+    before = database.read_bytes()
+    sub = tmp_path / "src"
+    sub.mkdir()
+    result = json.loads(handler()({"mode": "init", "repo": str(sub)}))
+    assert result["ok"] and result["already_indexed"] is True and result["mode"] == "init"
+    assert "already indexed" in result["output"] and f"codegraph index {tmp_path}" in result["output"]
+    assert not calls and not lookups
+    assert database.read_bytes() == before
+
+
+def test_init_on_an_indexed_repo_still_excludes_it(cli, tmp_path):
+    # An index built from a shell shows up in `git status` until excluded.
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    _indexed_marker(tmp_path)
+    _init_ok(handler, tmp_path)
+    assert (info / "exclude").read_text().splitlines() == [".codegraph/"]
+
+
+def test_an_already_indexed_repo_is_refused_while_it_is_unsafe(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".codegraph").mkdir()
+    (tmp_path / ".codegraph" / "codegraph.db").write_text("x")
+    (tmp_path / ".codegraph" / ".gitignore").symlink_to(tmp_path / "outside")
+    result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
+    assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+@pytest.mark.parametrize("mode", ["init", "sync", "query", "status"])
+def test_every_child_runs_with_telemetry_and_update_checks_off(cli, tmp_path, mode, monkeypatch):
+    # The plugin is local-only, while codegraph 1.5.0 sends telemetry and
+    # checks for updates by default; an operator opt-in cannot switch it back on.
+    _, handler, calls, _, _ = cli
+    monkeypatch.setenv("CODEGRAPH_TELEMETRY", "1")
+    monkeypatch.setenv("DO_NOT_TRACK", "0")
+    monkeypatch.setenv("PATH_MARKER", "kept")
+    (tmp_path / ".git").mkdir()
+    if mode != "init":
+        _indexed_marker(tmp_path)
+    args = {"mode": mode, "repo": str(tmp_path)} | ({"query": "x"} if mode == "query" else {})
+    assert json.loads(handler()(args))["ok"]
+    env = calls[0][1]["env"]
+    assert {k: env[k] for k in OFFLINE} == OFFLINE and env["PATH_MARKER"] == "kept"
+
+
+def test_init_reports_a_missing_fcntl_as_an_actionable_error(cli, tmp_path, monkeypatch):
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
+    assert result["error"]["code"] == "execution_error" and "POSIX file locking" in result["error"]["message"]
+    assert not calls
+
+
+@pytest.mark.parametrize("value", [".codegraph-alt", "../elsewhere"])
+def test_sync_refuses_an_alternate_codegraph_dir(cli, tmp_path, value):
+    _, handler, calls, _, env = cli
+    _indexed(tmp_path)
+    env["CODEGRAPH_DIR"] = value
+    result = json.loads(handler()({"mode": "sync", "repo": str(tmp_path)}))
+    assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+def test_sync_refuses_a_symlinked_index(cli, tmp_path):
+    # A second checkout whose .codegraph points at the first one's would
+    # write that index under the second checkout's lock.
+    _, handler, calls, _, _ = cli
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    _indexed(owner)
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (other / ".codegraph").symlink_to(owner / ".codegraph", target_is_directory=True)
+    result = json.loads(handler()({"mode": "sync", "repo": str(other)}))
+    assert result["error"]["code"] == "unsafe_index_location" and not calls

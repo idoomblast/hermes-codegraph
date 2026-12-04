@@ -10,7 +10,6 @@ from .paths import (
     BusyError,
     IndexLocationError,
     _absolute,
-    cli_lock_holder,
     declared_session_cwd,
     exclude_index,
     find_git_root,
@@ -132,18 +131,27 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
     return cwd, argv
 
 
+_ALREADY_INDEXED = ("{root} is already indexed; use codegraph (query/explore/callers/callees/impact) to "
+                    "explore it. init never rebuilds an index: to rebuild a damaged one, run `codegraph "
+                    "index {root}` from a shell.")
+
+# codegraph phones home (telemetry, update check) unless told not to; the
+# plugin is local-only, so every child gets the documented opt-outs.
+_OFFLINE_ENV = {"DO_NOT_TRACK": "1", "CODEGRAPH_TELEMETRY": "0", "CODEGRAPH_NO_UPDATE_CHECK": "1"}
+
+
 def _init_command(root):
-    """``init`` for a fresh root, ``index`` to rebuild; call only under ``root_lock``."""
+    """``init`` argv for a root without an index, or None when it is already indexed.
+
+    Call only under ``root_lock``.
+    """
     try:
         plan = index_plan(root)
     except IndexLocationError as exc:
         raise _Refusal("unsafe_index_location", str(exc)) from None
-    holder = cli_lock_holder(root)
-    if holder is not None:
-        raise _Refusal("busy", f"codegraph process {holder} is writing this index; retry when it finishes")
-    # `codegraph init` is a no-op on a root that already holds a database, even
-    # a corrupt or truncated one; `index` rebuilds it.
-    return [plan, "--", str(root)]
+    if plan == "indexed":
+        return None
+    return ["init", "--", str(root)]
 
 
 def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd,
@@ -169,20 +177,28 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
 
         if mode not in _WRITER_MODES:
             return _launch(mode, cwd, command)
-        if mode == "init":
-            alternate = environ.get("CODEGRAPH_DIR")
-            if alternate not in (None, "", ".codegraph"):
-                # codegraph would index into (and walk up to) a different
-                # directory than the one the plugin checked and excludes.
-                return _failure(mode, "unsafe_index_location",
-                                f"CODEGRAPH_DIR={alternate!r} is set; init only builds .codegraph")
+        alternate = environ.get("CODEGRAPH_DIR", os.environ.get("CODEGRAPH_DIR"))
+        if alternate not in (None, "", ".codegraph"):
+            # codegraph would write into (and walk up to) a different directory
+            # than the one the plugin checked, locked and excludes.
+            return _failure(mode, "unsafe_index_location",
+                            f"CODEGRAPH_DIR={alternate!r} is set; {mode} only writes .codegraph")
         try:
             with root_lock(cwd):
+                if mode == "sync":
+                    try:
+                        index_plan(cwd)  # the index it writes is the one this lock guards
+                    except IndexLocationError as exc:
+                        return _failure(mode, "unsafe_index_location", str(exc))
                 if mode == "init":
                     try:
                         command = _init_command(cwd)
                     except _Refusal as refusal:
                         return _failure(mode, refusal.code, str(refusal))
+                    if command is None:
+                        exclude_index(cwd)
+                        return json.dumps({"ok": True, "mode": mode, "already_indexed": True,
+                                           "output": _ALREADY_INDEXED.format(root=cwd), "truncated": False})
                 return _launch(mode, cwd, command)
         except BusyError as exc:
             return _failure(mode, "busy", f"{exc}; retry when it finishes")
@@ -197,6 +213,7 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
                 return _failure(mode, "binary_missing", "codegraph not found on PATH")
             proc = run(
                 [os.path.abspath(binary), *command], cwd=str(cwd), timeout=timeout, shell=False,
+                env={**os.environ, **_OFFLINE_ENV},
                 stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                 errors="replace", check=False,
             )

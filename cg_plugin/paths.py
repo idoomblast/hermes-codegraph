@@ -3,7 +3,6 @@
 import contextlib
 import os
 import stat
-import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -223,7 +222,10 @@ class IndexLocationError(Exception):
 
 
 def index_plan(root):
-    """``"init"`` for a root without a database, ``"index"`` to rebuild an existing one.
+    """``"init"`` for a root without a database, ``"indexed"`` when one already exists.
+
+    The plugin never rebuilds: ``codegraph index`` deletes the database before
+    it takes codegraph's own lock, so a rebuild is left to an explicit CLI run.
 
     Never follows links: a tracked ``.codegraph`` symlink, or a link inside it,
     survives ``git clone``, and following it would create, or delete and rebuild,
@@ -251,39 +253,7 @@ def index_plan(root):
                 if not entry.is_file(follow_symlinks=False):
                     raise IndexLocationError(f"{location / entry.name} is not a regular file")
                 database = True
-    return "index" if database else "init"
-
-
-_CLI_LOCK_STALE_SECONDS = 120  # codegraph's own FileLock.STALE_TIMEOUT_MS
-
-
-def cli_lock_holder(root):
-    """The PID of a live codegraph process writing this index, or None.
-
-    Mirrors codegraph 1.5.0's ``FileLock``: ``.codegraph/codegraph.lock`` holds a
-    PID, and a lock older than two minutes or naming a dead process is stale.
-    """
-    lock = Path(root) / ".codegraph" / "codegraph.lock"
-    try:
-        status = os.lstat(lock)
-        if not stat.S_ISREG(status.st_mode) or status.st_size > 64:
-            return None
-        if time.time() - status.st_mtime >= _CLI_LOCK_STALE_SECONDS:
-            return None
-        pid = int(lock.read_text(encoding="ascii").strip())
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    if pid <= 0:
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:
-        return pid
-    except OSError:
-        return None
-    return pid
+    return "indexed" if database else "init"
 
 
 class BusyError(Exception):
@@ -294,12 +264,14 @@ class BusyError(Exception):
 def root_lock(root):
     """Hold an exclusive, non-blocking ``flock`` on the repository root directory itself.
 
-    ``codegraph index`` deletes the database before it takes codegraph's own
-    lock, so an init must never overlap another init or a sync of the same
-    root. Locking the directory (opened read-only) gives every process of every
+    Two writers of one index (two inits building it, or an init and a sync)
+    must never overlap. Locking the directory (opened read-only) gives every process of every
     profile the same lock whatever its ``TMPDIR`` is, and writes nothing.
     """
-    import fcntl  # POSIX only; importing lazily keeps the rest of the plugin importable elsewhere
+    try:
+        import fcntl  # POSIX only; importing lazily keeps the rest of the plugin importable elsewhere
+    except ImportError:
+        raise OSError("init and sync need POSIX file locking (fcntl), which this host lacks") from None
 
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     try:

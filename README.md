@@ -2,7 +2,7 @@
 
 A Hermes plugin that exposes a local CodeGraph index as one eager `codegraph` tool. Use it to find symbols, inspect source and graph context, trace callers and callees, measure blast radius, and check or sync an index without leaving the agent.
 
-The plugin is a thin wrapper around the `codegraph` CLI. It has no Python runtime dependencies, makes no network calls, and needs no resident daemon. It leaves `read_file` unblocked with file content unchanged: symbol lookup goes to `codegraph`, and full-file reading stays in `read_file` (at most one passive `_codegraph_hint` JSON member may be added on an eligible first-touch outside the startup root).
+The plugin is a thin wrapper around the `codegraph` CLI. It has no Python runtime dependencies, makes no network calls (it switches the CLI's own telemetry and update check off for every call), and needs no resident daemon. It leaves `read_file` unblocked with file content unchanged: symbol lookup goes to `codegraph`, and full-file reading stays in `read_file` (at most one passive `_codegraph_hint` JSON member may be added on an eligible first-touch outside the startup root).
 
 ## What's new in v0.2.0
 
@@ -59,7 +59,7 @@ codegraph init .
 codegraph status .
 ```
 
-After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index). `init` and `sync` on one repository never overlap, across processes and profiles: the plugin holds an exclusive lock on the repository directory itself while either runs, so a second call returns `busy` instead of rebuilding under the first. An index location that is not plain files and directories (a symlinked `.codegraph`, or a link inside it such as `.codegraph/.gitignore`) is refused with `unsafe_index_location`, and so is `init` while `CODEGRAPH_DIR` names another directory.
+After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index launches nothing and answers `already_indexed`: the plugin never rebuilds an index, because `codegraph index` deletes the database before it locks. To rebuild a damaged index, run `codegraph index <repo>` from a shell. `init` and `sync` on one repository never overlap, across processes and profiles: the plugin holds an exclusive lock on the repository directory itself while either runs, so a second call returns `busy`. An index location that is not plain files and directories (a symlinked `.codegraph`, or a link inside it such as `.codegraph/.gitignore`) is refused with `unsafe_index_location`, and so is `init` or `sync` while `CODEGRAPH_DIR` names another directory. The plugin treats the repository you work in as trusted: these checks stop accidents and clone-borne links, not a hostile local layout.
 
 Run `codegraph sync .` after larger edits, or call the tool with `mode="sync"` on an already indexed repository.
 

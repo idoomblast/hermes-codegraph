@@ -22,7 +22,7 @@ Success criteria:
 5. **Fail open.** A missing CLI, non-zero exit, timeout, malformed payload, or exception returns the original tool result or a structured error, never a broken result.
 6. **No hard blocking by default.** Any blocking behavior would require an explicit opt-in configuration flag that defaults off. v0.2 does not implement one.
 7. **Python 3.9+ compatible source.** The host may run a newer interpreter, but the plugin stays portable with zero third-party runtime dependencies (`dependencies = []`).
-8. **No network calls and no resident daemon.** The plugin calls the local CLI and nothing else.
+8. **No network calls and no resident daemon.** The plugin calls the local CLI and nothing else, and runs it with the CLI's telemetry and update check switched off.
 
 ## Architecture
 
@@ -32,7 +32,7 @@ Success criteria:
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
 - Working directory: an explicit `repo` first, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd. `TERMINAL_CWD` is process-global and a gateway keeps it at its launch directory, so the session-scoped value must outrank it or a session working elsewhere inspects the wrong tree.
 - Per-call timeout: 600 seconds for `init`, 30 seconds for `explore`, 10 seconds otherwise.
-- `init` refuses a directory outside any Git repository with the structured error `not_a_git_repo`, and rebuilds an existing index with `codegraph index`. `init` and `sync` hold an exclusive lock on the repository directory itself, shared by every process and profile, and return `busy` instead of overlapping each other or a live codegraph writer; `init` returns `unsafe_index_location` for an index location that is a link, contains a link or special file, or is redirected by `CODEGRAPH_DIR`. Output and diagnostics are capped.
+- `init` refuses a directory outside any Git repository with the structured error `not_a_git_repo`, and never rebuilds: on an indexed root it launches nothing and returns `already_indexed`. `init` and `sync` hold an exclusive lock on the repository directory itself, shared by every process and profile, and return `busy` instead of overlapping each other; both return `unsafe_index_location` for an index location that is a link, contains a link or special file, or is redirected by `CODEGRAPH_DIR`. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 
 ### B. Eager registration
