@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -300,6 +302,12 @@ def test_failed_init_leaves_the_exclude_file_alone(cli, tmp_path):
 
     assert json.loads(handler(run=run)({"mode": "init", "repo": str(tmp_path)}))["error"]["code"] == "nonzero_exit"
     assert not (tmp_path / ".git" / "info").exists()
+
+
+def _rebuild_command(result):
+    """The shell command the already-indexed answer hands the operator, split as a shell would."""
+    [command] = re.findall(r"run `([^`]+)`", result["output"])
+    return shlex.split(command)
 
 
 def _init_ok(handler, repo):
@@ -762,7 +770,8 @@ def test_init_on_an_indexed_repo_never_launches_the_cli(cli, tmp_path, db):
     sub.mkdir()
     result = json.loads(handler()({"mode": "init", "repo": str(sub)}))
     assert result["ok"] and result["already_indexed"] is True and result["mode"] == "init"
-    assert "already indexed" in result["output"] and f"codegraph index {tmp_path}" in result["output"]
+    assert "already indexed" in result["output"]
+    assert _rebuild_command(result) == ["codegraph", "index", "--", str(tmp_path)]
     assert not calls and not lookups
     assert database.read_bytes() == before
 
@@ -833,3 +842,73 @@ def test_sync_refuses_a_symlinked_index(cli, tmp_path):
     (other / ".codegraph").symlink_to(owner / ".codegraph", target_is_directory=True)
     result = json.loads(handler()({"mode": "sync", "repo": str(other)}))
     assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+# --- gate round 5: a usable rebuild command, a shared exclude written once, Git's own pattern rules ---
+
+
+def test_the_rebuild_command_survives_a_path_with_spaces_and_shell_characters(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    root = tmp_path / "ordinary checkout $HOME 'x'"
+    root.mkdir()
+    _indexed(root)
+    result = _init_ok(handler, root)
+    assert _rebuild_command(result) == ["codegraph", "index", "--", str(root)] and not calls
+
+
+def test_two_worktrees_sharing_one_exclude_append_the_rule_once(cli, tmp_path, monkeypatch):
+    # Each worktree's init locks its own root, but both write the common
+    # exclude: hold the first append after its read and run the second.
+    module, handler, _, _, _ = cli
+    paths = sys.modules[module.__name__.rsplit(".", 1)[0] + ".paths"]
+    common = _git_dir(tmp_path / "main" / ".git")
+    roots = []
+    for name in ("wt1", "wt2"):
+        gitdir = common / "worktrees" / name
+        gitdir.mkdir(parents=True)
+        (gitdir / "HEAD").write_text("ref: refs/heads/x\n")
+        (gitdir / "commondir").write_text("../..\n")
+        root = tmp_path / name
+        root.mkdir()
+        (root / ".git").write_text(f"gitdir: {gitdir}\n")
+        roots.append(root)
+
+    real_pattern = paths._git_pattern
+    first_read, release = threading.Event(), threading.Event()
+
+    def slow_pattern(line):
+        if threading.current_thread().name == "first":
+            first_read.set()
+            release.wait(5)
+        return real_pattern(line)
+
+    (common / "info").mkdir()
+    (common / "info" / "exclude").write_text("# local rules\n")
+    monkeypatch.setattr(paths, "_git_pattern", slow_pattern)
+    first = threading.Thread(target=lambda: _init_ok(handler, roots[0]), name="first")
+    first.start()
+    try:
+        assert first_read.wait(5)
+        second = threading.Thread(target=lambda: _init_ok(handler, roots[1]), name="second")
+        second.start()
+        second.join(0.5)
+        assert second.is_alive(), "the second append did not wait for the first"
+    finally:
+        release.set()
+        first.join(10)
+    second.join(10)
+    assert (common / "info" / "exclude").read_text().splitlines() == ["# local rules", ".codegraph/"]
+
+
+@pytest.mark.parametrize("line, counts", [
+    (".codegraph/", True), (".codegraph/   ", True), ("/.codegraph", True),
+    (".codegraph/\t", False), (" .codegraph/", False), ("\t.codegraph", False),
+])
+def test_an_existing_rule_counts_only_when_git_reads_it_as_the_same_pattern(cli, tmp_path, line, counts):
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    info.mkdir()
+    (info / "exclude").write_text(line + "\n")
+    _init_ok(handler, tmp_path)
+    expected = [line] if counts else [line, ".codegraph/"]
+    assert (info / "exclude").read_text().splitlines() == expected

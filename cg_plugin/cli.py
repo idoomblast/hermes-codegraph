@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -91,8 +92,8 @@ class _Refusal(Exception):
         self.code = code
 
 
-# Modes that write the index. They hold the root lock so that an init (whose
-# `codegraph index` deletes the database first) never overlaps another writer.
+# Modes that write the index. They hold the root lock so that two writers of
+# one index (two inits, or an init and a sync) never overlap.
 _WRITER_MODES = frozenset({"init", "sync"})
 
 
@@ -108,7 +109,7 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
         cwd = find_git_root(cwd)
         if cwd is None:
             raise _Refusal("not_a_git_repo", "init requires a directory inside a Git repository")
-        # The init/index choice is made later, under the root lock.
+        # Whether to launch at all (no index yet) is decided later, under the root lock.
         return cwd, None
     if mode in _SCOPE_MODES:
         return cwd, [mode, "--", str(cwd)]
@@ -132,8 +133,8 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
 
 
 _ALREADY_INDEXED = ("{root} is already indexed; use codegraph (query/explore/callers/callees/impact) to "
-                    "explore it. init never rebuilds an index: to rebuild a damaged one, run `codegraph "
-                    "index {root}` from a shell.")
+                    "explore it. init never rebuilds an index: to rebuild a damaged one, run `{command}` "
+                    "from a shell.")
 
 # codegraph phones home (telemetry, update check) unless told not to; the
 # plugin is local-only, so every child gets the documented opt-outs.
@@ -198,7 +199,9 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
                     if command is None:
                         exclude_index(cwd)
                         return json.dumps({"ok": True, "mode": mode, "already_indexed": True,
-                                           "output": _ALREADY_INDEXED.format(root=cwd), "truncated": False})
+                                           "output": _ALREADY_INDEXED.format(
+                                               root=cwd, command=shlex.join(["codegraph", "index", "--", str(cwd)])),
+                                           "truncated": False})
                 return _launch(mode, cwd, command)
         except BusyError as exc:
             return _failure(mode, "busy", f"{exc}; retry when it finishes")

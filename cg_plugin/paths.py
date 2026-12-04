@@ -174,6 +174,9 @@ def _append_exclude(info):
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     descriptor = os.open(info / "exclude", flags, 0o644)
     try:
+        # Linked worktrees share this file while each init locks its own root,
+        # so the read-check-append must be serialized on the file itself.
+        _lock_file(descriptor)
         status = os.fstat(descriptor)
         # A real exclude file is a few KiB; anything larger is not worth
         # reading (a sparse file costs nothing to plant and Git reads it fast).
@@ -187,14 +190,30 @@ def _append_exclude(info):
         current = b"".join(chunks)
         if len(current) > _EXCLUDE_MAX_BYTES:
             return
-        # Git strips trailing spaces from a pattern but keeps leading ones.
         lines = current.decode("utf-8").splitlines()
-        if any(line.rstrip() in _EQUIVALENT_RULES for line in lines):
+        if any(_git_pattern(line) in _EQUIVALENT_RULES for line in lines):
             return
         separator = b"" if not current or current.endswith(b"\n") else b"\n"
         os.write(descriptor, separator + _EXCLUDE_LINE.encode() + b"\n")
     finally:
         os.close(descriptor)
+
+
+def _git_pattern(line):
+    """The pattern Git reads from an exclude line: trailing unescaped spaces dropped, nothing else.
+
+    Git keeps leading whitespace and trailing tabs, so ``" .codegraph/"`` or
+    ``".codegraph/\t"`` is a different pattern that ignores nothing here.
+    """
+    return line.rstrip(" ")
+
+
+def _lock_file(descriptor):
+    try:
+        import fcntl
+    except ImportError:  # no POSIX locking: the append stays best effort
+        return
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
 
 
 def exclude_index(root):
