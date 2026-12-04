@@ -1,5 +1,7 @@
 """Resolve tool paths without changing the process working directory."""
 
+import os
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -98,24 +100,85 @@ def find_git_root(anchor):
 
 
 _EXCLUDE_LINE = ".codegraph/"
+# Rules that already keep the index out of `git status`.
+_EQUIVALENT_RULES = {".codegraph", ".codegraph/", "/.codegraph", "/.codegraph/"}
+
+
+def _is_git_dir(path):
+    """True only for a real directory shaped like a Git directory, never a symlink to one."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return False
+        return (path / "HEAD").is_file() and (path / "objects").is_dir() and (path / "refs").is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _pointer(path, prefix=""):
+    """The path a small Git pointer file names, or None (unreadable, oversized, malformed)."""
+    with open(path, "rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        return None
+    text = raw.decode("utf-8").strip()
+    if prefix:
+        if not text.startswith(prefix):
+            return None
+        text = text[len(prefix):].strip()
+    if not text or "\0" in text or "\n" in text:
+        return None
+    return Path(text)
 
 
 def _git_common_dir(root):
-    """The repository's shared Git directory (where ``info/exclude`` lives), or None."""
+    """The repository's shared Git directory (where ``info/exclude`` lives), or None.
+
+    A ``.git`` file and its ``commondir`` are pointers anyone can write into a
+    copied or archived tree, so the directory they name is accepted only if it
+    looks like a real Git directory; Git itself refuses anything else.
+    """
     git = Path(root) / ".git"
-    if git.is_dir():
-        return git
-    text = git.read_text(encoding="utf-8").strip()
-    if not text.startswith("gitdir:"):
+    if stat.S_ISDIR(os.lstat(git).st_mode):
+        return git if _is_git_dir(git) else None
+    gitdir = _pointer(git, "gitdir:")
+    if gitdir is None:
         return None
-    gitdir = Path(text[len("gitdir:"):].strip())
     if not gitdir.is_absolute():
         gitdir = Path(root) / gitdir
     commondir = gitdir / "commondir"
     if commondir.is_file():
-        common = Path(commondir.read_text(encoding="utf-8").strip())
-        return (common if common.is_absolute() else gitdir / common).resolve()
-    return gitdir.resolve()
+        common = _pointer(commondir)
+        if common is None:
+            return None
+        gitdir = common if common.is_absolute() else gitdir / common
+    gitdir = Path(os.path.realpath(gitdir))
+    return gitdir if _is_git_dir(gitdir) else None
+
+
+def _append_exclude(info):
+    """Append the rule to ``info/exclude`` without following links or blocking on special files."""
+    try:
+        mode = os.lstat(info).st_mode
+    except FileNotFoundError:
+        os.mkdir(info)
+        mode = os.lstat(info).st_mode
+    if not stat.S_ISDIR(mode):
+        return
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    descriptor = os.open(info / "exclude", flags, 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return
+        current = b""
+        while chunk := os.read(descriptor, 65536):
+            current += chunk
+        lines = current.decode("utf-8").splitlines()
+        if any(line.strip() in _EQUIVALENT_RULES for line in lines):
+            return
+        separator = b"" if not current or current.endswith(b"\n") else b"\n"
+        os.write(descriptor, separator + _EXCLUDE_LINE.encode() + b"\n")
+    finally:
+        os.close(descriptor)
 
 
 def exclude_index(root):
@@ -123,20 +186,16 @@ def exclude_index(root):
 
     ``codegraph init`` writes ``.codegraph/.gitignore`` that ignores everything
     except itself, so the directory still shows as untracked. ``info/exclude``
-    is never committed, so this leaves no diff in the repository. Best effort:
-    a failure here never fails the init that already succeeded.
+    is never committed, so this leaves no diff in the repository.
+
+    Best effort, and never trusted further than Git would trust it: the common
+    directory must look like a real Git directory, ``info`` must be a real
+    directory and ``exclude`` a regular file, opened without following links or
+    blocking. Any refusal or error is silent: the init already succeeded.
     """
     try:
         common = _git_common_dir(root)
-        if common is None or not common.is_dir():
-            return
-        exclude = common / "info" / "exclude"
-        current = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-        if _EXCLUDE_LINE in current.splitlines():
-            return
-        exclude.parent.mkdir(exist_ok=True)
-        separator = "" if not current or current.endswith("\n") else "\n"
-        with exclude.open("a", encoding="utf-8") as handle:
-            handle.write(f"{separator}{_EXCLUDE_LINE}\n")
-    except (OSError, UnicodeDecodeError):
+        if common is not None:
+            _append_exclude(common / "info")
+    except Exception:  # the index exists; this step may never turn that into a failure
         return

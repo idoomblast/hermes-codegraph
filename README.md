@@ -59,7 +59,7 @@ codegraph init .
 codegraph status .
 ```
 
-After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself.
+After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index).
 
 Run `codegraph sync .` after larger edits, or call the tool with `mode="sync"` on an already indexed repository.
 

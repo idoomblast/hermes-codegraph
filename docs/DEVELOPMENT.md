@@ -49,11 +49,11 @@ If the tool handle is `None`, middleware is still recorded, but as a pure passth
 
 - The schema accepts only `mode`, `query`, `repo`, and `path`.
 - Values must be non-empty strings without NUL bytes.
-- `sync` and `status` reject `query`; `node` and `affected` require `query` and/or `path`.
+- `sync`, `status`, and `init` reject `query`; `node` and `affected` require `query` and/or `path`.
 - The working directory is an explicit `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd.
 - `codegraph` is resolved with `shutil.which` on every call. Do not hardcode an absolute path.
 - `init` has a 600-second timeout and `explore` 30 seconds; every other mode has 10 seconds.
-- `init` resolves the selected directory to its enclosing Git root with `find_git_root` (which, unlike `inspect_repo`, does not stop at an index marker) and refuses a directory outside any Git repository with `not_a_git_repo`. After a successful run, `exclude_index` appends `.codegraph/` once to the common Git directory's `info/exclude` (following a worktree's `gitdir` and `commondir`), best effort and never failing the call.
+- `init` resolves the selected directory to its enclosing Git root with `find_git_root` (which, unlike `inspect_repo`, does not stop at an index marker) and refuses a directory outside any Git repository with `not_a_git_repo`. A root that already holds `.codegraph/codegraph.db` gets `codegraph index -- <root>` instead, because codegraph 1.5.0 `init` is a no-op on an existing (even corrupt) database. After a successful run, `exclude_index` appends `.codegraph/` once to the common Git directory's `info/exclude` (following a worktree's `gitdir` and `commondir`). `.git` pointers are untrusted input from copied or archived trees: the resolved directory must look like a Git directory (`HEAD`, `objects/`, `refs/`), `info` must be a real directory, and `exclude` is opened with `O_NOFOLLOW | O_NONBLOCK` and written only when `fstat` says it is a regular file. Every error or refusal in that step is swallowed, never failing the call.
 - Output is capped at 24,000 characters and diagnostics at 1,024 characters.
 - All failures return a structured JSON error; no exception escapes the handler.
 

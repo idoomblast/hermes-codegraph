@@ -1,5 +1,7 @@
 import json
+import os
 import subprocess
+import threading
 
 import pytest
 
@@ -232,12 +234,21 @@ def test_init_indexes_the_git_root_from_any_subdirectory(cli, tmp_path):
     assert kwargs["cwd"] == str(repo) and kwargs["timeout"] == 600 and kwargs["shell"] is False
 
 
+def _git_dir(path):
+    """A minimal real-looking Git directory (HEAD, objects/, refs/)."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "HEAD").write_text("ref: refs/heads/main\n")
+    (path / "objects").mkdir(exist_ok=True)
+    (path / "refs").mkdir(exist_ok=True)
+    return path
+
+
 def test_init_keeps_the_index_out_of_git_status_without_a_tracked_diff(cli, tmp_path):
     # codegraph's own .codegraph/.gitignore un-ignores itself, so the directory
     # would show up as untracked. The plugin excludes it locally instead of
     # editing the repository's tracked .gitignore.
     _, handler, _, _, _ = cli
-    (tmp_path / ".git" / "info").mkdir(parents=True)
+    (_git_dir(tmp_path / ".git") / "info").mkdir()
     exclude = tmp_path / ".git" / "info" / "exclude"
     exclude.write_text("# git ls-files --others --exclude-from=.git/info/exclude\n*.swp")
     for _ in range(2):
@@ -248,9 +259,18 @@ def test_init_keeps_the_index_out_of_git_status_without_a_tracked_diff(cli, tmp_
     assert not (tmp_path / ".gitignore").exists()
 
 
+def test_init_does_not_duplicate_an_equivalent_exclude_rule(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    (_git_dir(tmp_path / ".git") / "info").mkdir()
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.write_text("/.codegraph\n")
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    assert exclude.read_text() == "/.codegraph\n"
+
+
 def test_init_excludes_through_a_worktree_common_dir(cli, tmp_path):
     _, handler, _, _, _ = cli
-    common = tmp_path / "main" / ".git"
+    common = _git_dir(tmp_path / "main" / ".git")
     gitdir = common / "worktrees" / "wt"
     gitdir.mkdir(parents=True)
     (gitdir / "commondir").write_text("../..\n")
@@ -259,11 +279,12 @@ def test_init_excludes_through_a_worktree_common_dir(cli, tmp_path):
     (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
     assert json.loads(handler()({"mode": "init", "repo": str(worktree)}))["ok"]
     assert (common / "info" / "exclude").read_text().splitlines() == [".codegraph/"]
+    assert not (gitdir / "info").exists()
 
 
 def test_failed_init_leaves_the_exclude_file_alone(cli, tmp_path):
     _, handler, _, _, _ = cli
-    (tmp_path / ".git").mkdir()
+    _git_dir(tmp_path / ".git")
 
     def run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 1, "", "boom")
@@ -272,10 +293,113 @@ def test_failed_init_leaves_the_exclude_file_alone(cli, tmp_path):
     assert not (tmp_path / ".git" / "info").exists()
 
 
-def test_init_succeeds_when_the_exclude_file_cannot_be_written(cli, tmp_path, monkeypatch):
+def _init_ok(handler, repo):
+    result = json.loads(handler()({"mode": "init", "repo": str(repo)}))
+    assert result["ok"], result
+    return result
+
+
+@pytest.mark.parametrize("pointer", ["loop", "nul", "missing"])
+def test_a_broken_gitdir_pointer_never_fails_a_successful_init(cli, tmp_path, pointer):
+    # The index is built before the exclude step runs; nothing that step does
+    # may turn the call into an error (a symlink loop raises RuntimeError on
+    # some Pythons, an embedded NUL raises ValueError).
+    _, handler, calls, _, _ = cli
+    if pointer == "loop":
+        (tmp_path / "a").symlink_to(tmp_path / "b")
+        (tmp_path / "b").symlink_to(tmp_path / "a")
+        target = tmp_path / "a"
+    elif pointer == "nul":
+        target = "/x\0y"
+    else:
+        target = tmp_path / "nonexistent" / "worktrees" / "x"
+    (tmp_path / ".git").write_text(f"gitdir: {target}\n")
+    _init_ok(handler, tmp_path)
+    assert calls[0][0] == [BIN, "init", "--", str(tmp_path)]
+
+
+def test_an_exclude_path_that_is_a_directory_is_left_alone(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    (_git_dir(tmp_path / ".git") / "info" / "exclude").mkdir(parents=True)
+    _init_ok(handler, tmp_path)
+    assert list((tmp_path / ".git" / "info" / "exclude").iterdir()) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_an_unwritable_info_directory_never_fails_the_init(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    info.mkdir()
+    info.chmod(0o500)
+    try:
+        _init_ok(handler, tmp_path)
+        assert not (info / "exclude").exists()
+    finally:
+        info.chmod(0o700)
+
+
+def test_a_symlinked_exclude_never_writes_through_to_its_target(cli, tmp_path):
+    # A copied or archived tree can carry a crafted .git; its info/exclude must
+    # not become a way to append to any file the user can write.
+    _, handler, _, _, _ = cli
+    victim = tmp_path / "victim.yaml"
+    victim.write_text("a: 1\n")
+    repo = tmp_path / "repo"
+    info = _git_dir(repo / ".git") / "info"
+    info.mkdir()
+    (info / "exclude").symlink_to(victim)
+    _init_ok(handler, repo)
+    assert victim.read_text() == "a: 1\n"
+
+
+def test_a_symlinked_info_directory_is_not_followed(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    repo = tmp_path / "repo"
+    (_git_dir(repo / ".git") / "info").symlink_to(elsewhere, target_is_directory=True)
+    _init_ok(handler, repo)
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("via", ["gitdir", "commondir"])
+def test_a_pointer_to_a_directory_that_is_not_a_git_dir_creates_nothing(cli, tmp_path, via):
+    _, handler, _, _, _ = cli
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    if via == "gitdir":
+        (repo / ".git").write_text(f"gitdir: {foreign}\n")
+    else:
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "commondir").write_text(f"{foreign}\n")
+        (repo / ".git").write_text(f"gitdir: {private}\n")
+    _init_ok(handler, repo)
+    assert list(foreign.iterdir()) == []
+
+
+def test_a_fifo_exclude_cannot_wedge_the_call(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    info.mkdir()
+    os.mkfifo(info / "exclude")
+    outcome = {}
+    worker = threading.Thread(
+        target=lambda: outcome.update(json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), "init hung on a FIFO info/exclude"
+    assert outcome["ok"]
+
+
+def test_init_succeeds_when_the_exclude_file_cannot_be_written(cli, tmp_path):
     _, handler, _, _, _ = cli
     (tmp_path / ".git").write_text("gitdir: /nonexistent/worktrees/x\n")
-    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    _init_ok(handler, tmp_path)
 
 
 def test_init_accepts_a_worktree_git_file(cli, tmp_path):
@@ -294,17 +418,45 @@ def test_init_refuses_a_directory_outside_any_git_repository(cli, tmp_path):
     assert not calls and not lookups
 
 
-def test_init_on_an_indexed_repo_reindexes_that_root(cli, tmp_path):
-    # Re-running init is safe (codegraph rebuilds the same index) and is the
-    # documented recovery for a corrupt database, so it is not refused.
+def test_init_on_an_indexed_repo_rebuilds_it_with_index(cli, tmp_path):
+    # codegraph 1.5.0 `init` is a no-op ("Already initialized") on a root that
+    # holds a database, even a corrupt or truncated one; `index` rebuilds it.
     _, handler, calls, _, _ = cli
     (tmp_path / ".git").mkdir()
     (tmp_path / ".codegraph").mkdir()
-    (tmp_path / ".codegraph" / "codegraph.db").touch()
+    (tmp_path / ".codegraph" / "codegraph.db").write_text("not a database")
     sub = tmp_path / "src"
     sub.mkdir()
-    assert json.loads(handler()({"mode": "init", "repo": str(sub)}))["ok"]
+    result = json.loads(handler()({"mode": "init", "repo": str(sub)}))
+    assert result["ok"] and result["mode"] == "init"
+    [(argv, kwargs)] = calls
+    assert argv == [BIN, "index", "--", str(tmp_path)]
+    assert kwargs["cwd"] == str(tmp_path) and kwargs["timeout"] == 600 and kwargs["shell"] is False
+
+
+def test_a_stray_index_below_the_root_does_not_stop_the_walk(cli, tmp_path):
+    # inspect_repo stops at the first index marker; init must reach the Git
+    # root and, since the root has no database, build a fresh one there.
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    nested = tmp_path / "apps" / "web"
+    (nested / ".codegraph").mkdir(parents=True)
+    (nested / ".codegraph" / "codegraph.db").touch()
+    _init_ok(handler, nested)
     assert calls[0][0] == [BIN, "init", "--", str(tmp_path)]
+
+
+def test_a_refusal_printed_on_stdout_reaches_the_error_message(cli, tmp_path):
+    # codegraph prints refusals ("looks like your home directory") on stdout
+    # with an empty stderr.
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git").mkdir()
+
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, "Refusing to initialize here\n", "")
+
+    error = json.loads(handler(run=run)({"mode": "init", "repo": str(tmp_path)}))["error"]
+    assert error["code"] == "nonzero_exit" and error["message"] == "Refusing to initialize here"
 
 
 def test_init_timeout_is_reported_with_its_own_budget(cli, tmp_path):

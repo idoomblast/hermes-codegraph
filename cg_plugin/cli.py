@@ -12,6 +12,7 @@ from .paths import (
     exclude_index,
     find_git_root,
     find_indexed_repo,
+    has_index,
     resolve_tool_cwd,
 )
 
@@ -99,6 +100,10 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
         cwd = find_git_root(cwd)
         if cwd is None:
             raise _Refusal("not_a_git_repo", "init requires a directory inside a Git repository")
+        if has_index(cwd):
+            # `codegraph init` is a no-op on a root that already holds a
+            # database, even a corrupt or truncated one; `index` rebuilds it.
+            return cwd, ["index", "--", str(cwd)]
     if mode in _SCOPE_MODES:
         return cwd, [mode, "--", str(cwd)]
 
@@ -152,8 +157,9 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
                 errors="replace", check=False,
             )
             if proc.returncode:
-                return _failure(mode, "nonzero_exit", proc.stderr.strip() or "codegraph exited unsuccessfully",
-                                returncode=proc.returncode)
+                # codegraph prints some refusals on stdout with an empty stderr.
+                reason = proc.stderr.strip() or proc.stdout.strip() or "codegraph exited unsuccessfully"
+                return _failure(mode, "nonzero_exit", reason, returncode=proc.returncode)
             if mode == "init":
                 exclude_index(cwd)
             output, truncated = _bounded(proc.stdout, _OUTPUT_CAP)
