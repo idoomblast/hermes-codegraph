@@ -16,6 +16,7 @@ from .paths import (
     find_git_root,
     find_indexed_repo,
     index_plan,
+    inspect_repo,
     resolve_tool_cwd,
     root_lock,
 )
@@ -109,8 +110,19 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
         cwd = find_git_root(cwd)
         if cwd is None:
             raise _Refusal("not_a_git_repo", "init requires a directory inside a Git repository")
+        if _is_home(cwd):
+            # A home directory kept in Git (dotfiles) would index every project under it.
+            raise _Refusal("home_directory", f"{cwd} is the home directory; init the project repository instead")
         # Whether to launch at all (no index yet) is decided later, under the root lock.
         return cwd, None
+    else:
+        # The CLI walks up past `.git` to the nearest index, so a nested or
+        # unindexed repository would silently read (and touch) a parent
+        # repository's index. Stop at the same boundary the startup notice uses.
+        status = inspect_repo(cwd)
+        if status is not None and not status.indexed:
+            raise _Refusal("not_indexed", f"{status.root} has no CodeGraph index yet; call codegraph with "
+                                          f"mode=init once, then retry")
     if mode in _SCOPE_MODES:
         return cwd, [mode, "--", str(cwd)]
 
@@ -139,6 +151,16 @@ _ALREADY_INDEXED = ("{root} is already indexed; use codegraph (query/explore/cal
 # codegraph phones home (telemetry, update check) unless told not to; the
 # plugin is local-only, so every child gets the documented opt-outs.
 _OFFLINE_ENV = {"DO_NOT_TRACK": "1", "CODEGRAPH_TELEMETRY": "0", "CODEGRAPH_NO_UPDATE_CHECK": "1"}
+
+
+def _is_home(root):
+    home = os.environ.get("HOME")
+    if not home:
+        return False
+    try:
+        return os.path.samefile(root, home)
+    except OSError:
+        return False
 
 
 def _init_command(root):

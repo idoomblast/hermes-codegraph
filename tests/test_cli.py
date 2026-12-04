@@ -912,3 +912,75 @@ def test_an_existing_rule_counts_only_when_git_reads_it_as_the_same_pattern(cli,
     _init_ok(handler, tmp_path)
     expected = [line] if counts else [line, ".codegraph/"]
     assert (info / "exclude").read_text().splitlines() == expected
+
+
+# --- gate round 5, finding 1: read modes stop at the same Git boundary as the notice ---
+
+
+READ_MODES = [("query", {"query": "f"}), ("explore", {"query": "f"}), ("callers", {"query": "f"}),
+              ("node", {"query": "f"}), ("status", {}), ("affected", {"query": "a.py"})]
+
+
+@pytest.mark.parametrize("mode, fields", READ_MODES)
+def test_a_nested_unindexed_repo_never_reads_the_parent_index(cli, tmp_path, mode, fields):
+    # The CLI walks up past `.git` to the nearest `.codegraph`, so a clone or
+    # submodule inside an indexed checkout would get the parent's symbols.
+    _, handler, calls, lookups, _ = cli
+    _indexed(tmp_path)
+    child = tmp_path / "vendor" / "lib"
+    (child / ".git").mkdir(parents=True)
+    result = json.loads(handler()({"mode": mode, "repo": str(child), **fields}))
+    assert not result["ok"] and result["error"]["code"] == "not_indexed"
+    assert "mode=init" in result["error"]["message"] and str(child) in result["error"]["message"]
+    assert not calls and not lookups
+
+
+def test_a_submodule_style_git_file_is_a_boundary_too(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    child = tmp_path / "themes" / "x"
+    child.mkdir(parents=True)
+    (child / ".git").write_text("gitdir: ../../.git/modules/x\n")
+    result = json.loads(handler()({"mode": "query", "query": "f", "repo": str(child)}))
+    assert result["error"]["code"] == "not_indexed" and not calls
+
+
+@pytest.mark.parametrize("mode, fields", READ_MODES)
+def test_read_modes_still_run_in_an_indexed_repo_and_outside_any_repo(cli, tmp_path, mode, fields):
+    # Indexed nested repo: its own index answers. No Git at all: the CLI's own
+    # behaviour is unchanged (it reports what it finds).
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    child = tmp_path / "pkg"
+    child.mkdir()
+    _indexed(child)
+    assert json.loads(handler()({"mode": mode, "repo": str(child), **fields}))["ok"]
+    loose = tmp_path.parent / (tmp_path.name + "-loose")
+    loose.mkdir()
+    assert json.loads(handler()({"mode": mode, "repo": str(loose), **fields}))["ok"]
+    assert len(calls) == 2
+
+
+def test_a_subdirectory_of_an_indexed_repo_still_reaches_its_index(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    deep = tmp_path / "src" / "a" / "b"
+    deep.mkdir(parents=True)
+    assert json.loads(handler()({"mode": "query", "query": "f", "repo": str(deep)}))["ok"] and calls
+
+
+def test_init_refuses_a_home_directory_kept_in_git(cli, tmp_path, monkeypatch):
+    # `git init ~` for dotfiles makes every project below home "inside" one
+    # repository; init from a plain folder there must not index all of home.
+    _, handler, calls, lookups, _ = cli
+    home = tmp_path / "home"
+    (home / ".git").mkdir(parents=True)
+    notes = home / "notes"
+    notes.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    result = json.loads(handler()({"mode": "init", "repo": str(notes)}))
+    assert result["error"]["code"] == "home_directory" and not calls and not lookups
+    project = home / "code" / "app"
+    (project / ".git").mkdir(parents=True)
+    _init_ok(handler, project)
+    assert calls[0][0][1:] == ["init", "--", str(project)]
