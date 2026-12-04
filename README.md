@@ -59,7 +59,7 @@ codegraph init .
 codegraph status .
 ```
 
-After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index).
+After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index). Concurrent `init` calls on one repository are serialized: a second one returns `busy` instead of rebuilding under the first, and an index location that is a symlink is refused (`unsafe_index_location`).
 
 Run `codegraph sync .` after larger edits, or call the tool with `mode="sync"` on an already indexed repository.
 
@@ -124,7 +124,7 @@ Failures return `ok:false` with an error code and message:
 {"ok":false,"mode":"query","error":{"code":"not_indexed","message":"..."}}
 ```
 
-Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `not_a_git_repo`, `binary_missing`, `timeout`, `nonzero_exit`, and `execution_error`. The timeout is 600 seconds for `init`, 30 seconds for `explore`, and 10 seconds for every other mode. Output is capped at 24,000 characters; diagnostics are capped at 1,024 characters. A capped output ends with `[codegraph output truncated]`.
+Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `not_a_git_repo`, `busy`, `unsafe_index_location`, `binary_missing`, `timeout`, `nonzero_exit`, and `execution_error`. The timeout is 600 seconds for `init`, 30 seconds for `explore`, and 10 seconds for every other mode. Output is capped at 24,000 characters; diagnostics are capped at 1,024 characters. A capped output ends with `[codegraph output truncated]`.
 
 ## Session prompt hint and passive first-touch discovery
 

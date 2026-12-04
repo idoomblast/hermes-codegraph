@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -25,7 +26,8 @@ def cli(load_plugin, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "fake output", "")
 
     def handler(**overrides):
-        deps = dict(which=which, run=run, environ=env, getcwd=lambda: str(tmp_path))
+        deps = dict(which=which, run=run, environ=env, getcwd=lambda: str(tmp_path),
+                    lock_dir=str(tmp_path / "_locks"))
         return module.make_handler(**(deps | overrides))
 
     return module, handler, calls, lookups, env
@@ -469,3 +471,134 @@ def test_init_timeout_is_reported_with_its_own_budget(cli, tmp_path):
     result = json.loads(handler(run=run)({"mode": "init", "repo": str(tmp_path)}))
     assert result["error"]["code"] == "timeout"
     assert "600 seconds" in result["error"]["message"]
+
+
+# --- gate round 2: concurrency, symlinked index directory, bounded exclude read ---
+
+
+def test_a_second_init_on_the_same_root_is_refused_while_the_first_runs(cli, tmp_path):
+    # `codegraph index` deletes the database before taking codegraph's own
+    # lock, so a second init/index on the same root must never be launched.
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        entered.set()
+        release.wait(10)
+        return subprocess.CompletedProcess(argv, 0, "done", "")
+
+    first = {}
+    worker = threading.Thread(
+        target=lambda: first.update(json.loads(handler(run=slow_run)({"mode": "init", "repo": str(tmp_path)}))))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        second = json.loads(handler(run=slow_run)({"mode": "init", "repo": str(tmp_path / ".")}))
+        assert not second["ok"] and second["error"]["code"] == "busy"
+        assert len(calls) == 1
+    finally:
+        release.set()
+        worker.join(10)
+    assert first["ok"]
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"], "lock was not released"
+
+
+def test_init_waits_out_a_live_codegraph_lock(cli, tmp_path):
+    # A CLI run outside the plugin (a shell, a git hook, `sync`) holds
+    # .codegraph/codegraph.lock while it writes; rebuilding then would delete
+    # the database under it.
+    _, handler, calls, lookups, _ = cli
+    (tmp_path / ".git").mkdir()
+    index = tmp_path / ".codegraph"
+    index.mkdir()
+    (index / "codegraph.db").write_text("x")
+    lock = index / "codegraph.lock"
+    lock.write_text(str(os.getpid()))
+    result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
+    assert result["error"]["code"] == "busy" and not calls and not lookups
+    stale = time.time() - 600
+    os.utime(lock, (stale, stale))
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    assert calls[0][0][1] == "index"
+
+
+@pytest.mark.parametrize("shape", ["symlink-with-db", "symlink-without-db", "file", "db-symlink"])
+def test_init_refuses_an_index_location_that_is_not_a_real_directory(cli, tmp_path, shape):
+    # A tracked `.codegraph` symlink survives `git clone`; following it would
+    # rebuild (delete) or create another repository's index.
+    _, handler, calls, lookups, _ = cli
+    victim = tmp_path / "victim" / ".codegraph"
+    victim.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    target = repo / ".codegraph"
+    if shape == "symlink-with-db":
+        (victim / "codegraph.db").write_text("victim")
+        target.symlink_to(victim, target_is_directory=True)
+    elif shape == "symlink-without-db":
+        target.symlink_to(victim, target_is_directory=True)
+    elif shape == "file":
+        target.write_text("not a directory")
+    else:
+        target.mkdir()
+        (victim / "codegraph.db").write_text("victim")
+        (target / "codegraph.db").symlink_to(victim / "codegraph.db")
+    result = json.loads(handler()({"mode": "init", "repo": str(repo)}))
+    assert not result["ok"] and result["error"]["code"] == "unsafe_index_location"
+    assert not calls and not lookups
+    assert sorted(p.name for p in victim.iterdir()) == (
+        [] if shape in ("symlink-without-db", "file") else ["codegraph.db"])
+
+
+def test_an_oversized_exclude_is_left_alone_and_read_in_bounded_time(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    info.mkdir()
+    exclude = info / "exclude"
+    with open(exclude, "wb") as handle:
+        handle.truncate(64 * 1024 * 1024)  # sparse: no disk cost
+    started = time.monotonic()
+    _init_ok(handler, tmp_path)
+    assert time.monotonic() - started < 2
+    assert exclude.stat().st_size == 64 * 1024 * 1024
+
+
+def test_an_oversized_gitdir_pointer_is_not_followed(cli, tmp_path):
+    # Git reads a .git file as one short line; a padded one is not a pointer.
+    _, handler, _, _, _ = cli
+    common = _git_dir(tmp_path / "main" / ".git")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").write_text(f"gitdir: {common}" + " " * 8192 + "\n")
+    _init_ok(handler, repo)
+    assert not (common / "info").exists()
+
+
+def test_a_dot_git_directory_that_is_not_a_git_dir_gets_no_exclude(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    _init_ok(handler, tmp_path)
+    assert list((tmp_path / ".git").iterdir()) == []
+
+
+def test_an_unreadable_commondir_never_falls_back_to_the_private_gitdir(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    private = _git_dir(tmp_path / "private")
+    (private / "commondir").write_text("")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").write_text(f"gitdir: {private}\n")
+    _init_ok(handler, repo)
+    assert not (private / "info").exists()
+
+
+def test_a_rule_with_leading_whitespace_does_not_count_as_present(cli, tmp_path):
+    # Git keeps leading whitespace in a pattern, so " .codegraph/" ignores nothing.
+    _, handler, _, _, _ = cli
+    info = _git_dir(tmp_path / ".git") / "info"
+    info.mkdir()
+    (info / "exclude").write_text(" .codegraph/\n")
+    _init_ok(handler, tmp_path)
+    assert (info / "exclude").read_text().splitlines() == [" .codegraph/", ".codegraph/"]

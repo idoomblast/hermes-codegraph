@@ -32,7 +32,7 @@ Success criteria:
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
 - Working directory: an explicit `repo` first, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd. `TERMINAL_CWD` is process-global and a gateway keeps it at its launch directory, so the session-scoped value must outrank it or a session working elsewhere inspects the wrong tree.
 - Per-call timeout: 600 seconds for `init`, 30 seconds for `explore`, 10 seconds otherwise.
-- `init` refuses a directory outside any Git repository with the structured error `not_a_git_repo`, and rebuilds an existing index with `codegraph index`. Output and diagnostics are capped.
+- `init` refuses a directory outside any Git repository with the structured error `not_a_git_repo`, and rebuilds an existing index with `codegraph index`. It holds a per-root cross-process lock and returns `busy` instead of overlapping another init or a live codegraph writer, and returns `unsafe_index_location` for a symlinked or non-directory index location. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 
 ### B. Eager registration

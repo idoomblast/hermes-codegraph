@@ -7,13 +7,18 @@ import subprocess
 from collections.abc import Mapping
 
 from .paths import (
+    BusyError,
+    IndexLocationError,
     _absolute,
+    cli_lock_holder,
     declared_session_cwd,
+    default_lock_dir,
     exclude_index,
     find_git_root,
     find_indexed_repo,
-    has_index,
+    index_plan,
     resolve_tool_cwd,
+    root_lock,
 )
 
 _SYMBOL_MODES = ("query", "explore", "callers", "callees", "impact")
@@ -100,10 +105,8 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
         cwd = find_git_root(cwd)
         if cwd is None:
             raise _Refusal("not_a_git_repo", "init requires a directory inside a Git repository")
-        if has_index(cwd):
-            # `codegraph init` is a no-op on a root that already holds a
-            # database, even a corrupt or truncated one; `index` rebuilds it.
-            return cwd, ["index", "--", str(cwd)]
+        # The init/index choice is made later, under the root lock.
+        return cwd, None
     if mode in _SCOPE_MODES:
         return cwd, [mode, "--", str(cwd)]
 
@@ -125,8 +128,22 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
     return cwd, argv
 
 
+def _init_command(root):
+    """``init`` for a fresh root, ``index`` to rebuild; call only under ``root_lock``."""
+    try:
+        plan = index_plan(root)
+    except IndexLocationError as exc:
+        raise _Refusal("unsafe_index_location", str(exc)) from None
+    holder = cli_lock_holder(root)
+    if holder is not None:
+        raise _Refusal("busy", f"codegraph process {holder} is writing this index; retry when it finishes")
+    # `codegraph init` is a no-op on a root that already holds a database, even
+    # a corrupt or truncated one; `index` rebuilds it.
+    return [plan, "--", str(root)]
+
+
 def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd,
-                 session_cwd=None):
+                 session_cwd=None, lock_dir=None):
     def handler(args, **context):
         mode = "query"
         try:
@@ -146,6 +163,21 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
         except Exception as exc:
             return _failure(mode, "invalid_cwd", str(exc))
 
+        if mode != "init":
+            return _launch(mode, cwd, command)
+        try:
+            with root_lock(lock_dir or default_lock_dir(), cwd):
+                try:
+                    command = _init_command(cwd)
+                except _Refusal as refusal:
+                    return _failure(mode, refusal.code, str(refusal))
+                return _launch(mode, cwd, command)
+        except BusyError as exc:
+            return _failure(mode, "busy", f"{exc}; retry when it finishes")
+        except Exception as exc:
+            return _failure(mode, "execution_error", str(exc))
+
+    def _launch(mode, cwd, command):
         timeout = _TIMEOUTS.get(mode, 10)
         try:
             binary = which("codegraph")

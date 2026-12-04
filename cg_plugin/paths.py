@@ -1,7 +1,12 @@
 """Resolve tool paths without changing the process working directory."""
 
+import contextlib
+import fcntl
+import hashlib
 import os
 import stat
+import tempfile
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -102,6 +107,7 @@ def find_git_root(anchor):
 _EXCLUDE_LINE = ".codegraph/"
 # Rules that already keep the index out of `git status`.
 _EQUIVALENT_RULES = {".codegraph", ".codegraph/", "/.codegraph", "/.codegraph/"}
+_EXCLUDE_MAX_BYTES = 1024 * 1024
 
 
 def _is_git_dir(path):
@@ -167,13 +173,22 @@ def _append_exclude(info):
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     descriptor = os.open(info / "exclude", flags, 0o644)
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        status = os.fstat(descriptor)
+        # A real exclude file is a few KiB; anything larger is not worth
+        # reading (a sparse file costs nothing to plant and Git reads it fast).
+        if not stat.S_ISREG(status.st_mode) or status.st_size > _EXCLUDE_MAX_BYTES:
             return
-        current = b""
-        while chunk := os.read(descriptor, 65536):
-            current += chunk
+        chunks = []
+        remaining = _EXCLUDE_MAX_BYTES + 1
+        while remaining and (chunk := os.read(descriptor, remaining)):
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        current = b"".join(chunks)
+        if len(current) > _EXCLUDE_MAX_BYTES:
+            return
+        # Git strips trailing spaces from a pattern but keeps leading ones.
         lines = current.decode("utf-8").splitlines()
-        if any(line.strip() in _EQUIVALENT_RULES for line in lines):
+        if any(line.rstrip() in _EQUIVALENT_RULES for line in lines):
             return
         separator = b"" if not current or current.endswith(b"\n") else b"\n"
         os.write(descriptor, separator + _EXCLUDE_LINE.encode() + b"\n")
@@ -199,3 +214,96 @@ def exclude_index(root):
             _append_exclude(common / "info")
     except Exception:  # the index exists; this step may never turn that into a failure
         return
+
+
+class IndexLocationError(Exception):
+    """``<root>/.codegraph`` (or its database) is not a plain directory/file the plugin may build into."""
+
+
+def index_plan(root):
+    """``"init"`` for a root without a database, ``"index"`` to rebuild an existing one.
+
+    Never follows links: a tracked ``.codegraph`` symlink survives ``git clone``,
+    and following it would create, or delete and rebuild, another repository's
+    index. Anything that is not a real directory holding a regular database
+    file raises ``IndexLocationError``.
+    """
+    location = Path(root) / ".codegraph"
+    try:
+        mode = os.lstat(location).st_mode
+    except FileNotFoundError:
+        return "init"
+    if not stat.S_ISDIR(mode):
+        raise IndexLocationError(f"{location} is not a directory")
+    try:
+        mode = os.lstat(location / "codegraph.db").st_mode
+    except FileNotFoundError:
+        return "init"
+    if not stat.S_ISREG(mode):
+        raise IndexLocationError(f"{location / 'codegraph.db'} is not a regular file")
+    return "index"
+
+
+_CLI_LOCK_STALE_SECONDS = 120  # codegraph's own FileLock.STALE_TIMEOUT_MS
+
+
+def cli_lock_holder(root):
+    """The PID of a live codegraph process writing this index, or None.
+
+    Mirrors codegraph 1.5.0's ``FileLock``: ``.codegraph/codegraph.lock`` holds a
+    PID, and a lock older than two minutes or naming a dead process is stale.
+    """
+    lock = Path(root) / ".codegraph" / "codegraph.lock"
+    try:
+        status = os.lstat(lock)
+        if not stat.S_ISREG(status.st_mode) or status.st_size > 64:
+            return None
+        if time.time() - status.st_mtime >= _CLI_LOCK_STALE_SECONDS:
+            return None
+        pid = int(lock.read_text(encoding="ascii").strip())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    except OSError:
+        return None
+    return pid
+
+
+def default_lock_dir():
+    """A per-user directory for the plugin's cross-process init locks."""
+    return os.path.join(tempfile.gettempdir(), f"hermes-codegraph-{os.getuid()}")
+
+
+class BusyError(Exception):
+    """Another init or index of the same root is running."""
+
+
+@contextlib.contextmanager
+def root_lock(lock_dir, root):
+    """Hold an exclusive, cross-process, non-blocking lock for one repository root.
+
+    ``codegraph index`` deletes the database before it takes codegraph's own
+    lock, so two inits of one root (parallel fleet sessions are separate
+    processes) must never overlap. The lock lives outside the repository.
+    """
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    status = os.lstat(lock_dir)
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+        raise OSError(f"unsafe lock directory: {lock_dir}")
+    name = hashlib.sha256(os.fsencode(os.path.realpath(root))).hexdigest()[:32] + ".lock"
+    descriptor = os.open(os.path.join(lock_dir, name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BusyError(f"another init of {root} is running") from None
+        yield
+    finally:
+        os.close(descriptor)
