@@ -53,7 +53,12 @@ _JSON_WHITESPACE = " \t\r\n"
 OBSERVED_STARTUP = "observed_startup"
 INDEXED_PASSIVE = "indexed_passive"
 UNINDEXED_NOTICE = "unindexed_notice"
-_READ_ONLY_PROFILES = {"explorer", "reviewer", "plan-reviewer", "librarian", "oracle"}
+# One notice for every profile: init runs through the codegraph tool itself, so a
+# profile without a terminal can follow it.
+UNINDEXED_NOTICE_TEXT = (
+    "This Git repository has no CodeGraph index yet. **You must** call codegraph with "
+    "mode=init once, then use codegraph (query/explore/callers/callees/impact) to explore."
+)
 
 
 class AdvisoryState:
@@ -105,24 +110,6 @@ class AdvisoryState:
 
 def _metadata(mapping, name):
     return mapping.get(name) if isinstance(mapping, Mapping) else None
-
-
-def resolve_profile_name(session_info=None, context=None, *, environ=None):
-    if environ is None:
-        environ = os.environ
-    for source, key in ((session_info, "profile_name"), (context, "profile_name"),
-                        (context, "profile"), (environ, "HERMES_PROFILE")):
-        value = _metadata(source, key)
-        if isinstance(value, str) and value.strip():
-            return value.strip().lower()
-    return None
-
-
-def format_unindexed_notice(profile_name):
-    status = "This Git repository has no CodeGraph index yet. "
-    if profile_name in _READ_ONLY_PROFILES:
-        return status + "Read-only profile: continue with native search and read tools."
-    return status + "Continue with native search and read tools."
 
 
 def _reject_constants(value):
@@ -323,9 +310,7 @@ class NudgePolicy:
         repo_key = str(status.root)
         key = (session_id, repo_key)
         if not status.indexed:
-            profile = resolve_profile_name(context.get("session_info"), context, environ=environ)
-            return self._emit_hint(UNINDEXED_NOTICE, key, result, validated,
-                                   format_unindexed_notice(profile))
+            return self._emit_hint(UNINDEXED_NOTICE, key, result, validated, UNINDEXED_NOTICE_TEXT)
         if not self.which("codegraph"):
             return None
 

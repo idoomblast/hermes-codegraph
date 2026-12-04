@@ -6,10 +6,20 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 
-from .paths import _absolute, declared_session_cwd, find_indexed_repo, resolve_tool_cwd
+from .paths import (
+    _absolute,
+    declared_session_cwd,
+    exclude_index,
+    find_git_root,
+    find_indexed_repo,
+    resolve_tool_cwd,
+)
 
 _SYMBOL_MODES = ("query", "explore", "callers", "callees", "impact")
-_MODES = ("query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status")
+_MODES = ("query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status",
+          "init")
+_SCOPE_MODES = ("sync", "status", "init")
+_TIMEOUTS = {"explore": 30, "init": 600}
 _FIELDS = {"mode", "query", "repo", "path"}
 _OUTPUT_CAP = 24000
 _DIAGNOSTIC_CAP = 1024
@@ -18,16 +28,18 @@ _MARKER = "\n[codegraph output truncated]"
 SCHEMA = {
     "name": "codegraph",
     "description": "Explore a local CodeGraph index: find symbols, inspect code and relationships, "
-    "find affected code, check index status, or explicitly sync an existing index.",
+    "find affected code, check index status, explicitly sync an existing index, or build a new "
+    "index for an unindexed Git repository (mode=init).",
     "parameters": {
         "type": "object",
         "properties": {
             "mode": {"type": "string", "enum": list(_MODES), "default": "query",
-                     "description": "Operation; sync requires an existing local index."},
+                     "description": "Operation; sync requires an existing local index; init "
+                     "builds one at the enclosing Git repository root."},
             "query": {"type": "string", "description": "Required symbol or phrase for query, "
                       "explore, callers, callees and impact. For node supply a symbol and/or path. "
                       "For affected, newline-delimited file paths; provide at least one file via "
-                      "query or path. Omit for sync and status."},
+                      "query or path. Omit for sync, status and init."},
             "repo": {"type": "string", "description": "Working directory; overrides TERMINAL_CWD."},
             "path": {"type": "string", "description": "Source file for node or affected; also a cwd "
                      "hint when neither repo nor TERMINAL_CWD is set."},
@@ -60,11 +72,19 @@ def _validate(args):
         raise ValueError("Unknown codegraph mode")
     if mode in _SYMBOL_MODES and query is None:
         raise ValueError(f"{mode} requires query")
-    if mode in ("sync", "status") and query is not None:
+    if mode in _SCOPE_MODES and query is not None:
         raise ValueError(f"{mode} does not accept query")
     if mode in ("node", "affected") and query is None and path is None:
         raise ValueError(f"{mode} requires query or path")
     return mode, query, args.get("repo"), path
+
+
+class _Refusal(Exception):
+    """A call the plugin declines before launching the CLI."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
@@ -72,8 +92,14 @@ def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
     if mode == "sync":
         cwd = find_indexed_repo(cwd)
         if cwd is None:
-            return None, None
-    if mode in ("sync", "status"):
+            raise _Refusal("not_indexed", "No local CodeGraph index found for sync")
+    elif mode == "init":
+        # Only a Git repository is indexed, and always at its root: a scratch
+        # directory or the home directory would get an index nobody asked for.
+        cwd = find_git_root(cwd)
+        if cwd is None:
+            raise _Refusal("not_a_git_repo", "init requires a directory inside a Git repository")
+    if mode in _SCOPE_MODES:
         return cwd, [mode, "--", str(cwd)]
 
     argv = [mode, "-p", str(cwd)]
@@ -110,12 +136,12 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
         declared = session_cwd if session_cwd is not None else declared_session_cwd()
         try:
             cwd, command = _command(mode, query, repo, path, environ.get("TERMINAL_CWD"), getcwd, declared)
+        except _Refusal as refusal:
+            return _failure(mode, refusal.code, str(refusal))
         except Exception as exc:
             return _failure(mode, "invalid_cwd", str(exc))
-        if cwd is None:
-            return _failure(mode, "not_indexed", "No local CodeGraph index found for sync")
 
-        timeout = 30 if mode == "explore" else 10
+        timeout = _TIMEOUTS.get(mode, 10)
         try:
             binary = which("codegraph")
             if not binary:
@@ -128,6 +154,8 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
             if proc.returncode:
                 return _failure(mode, "nonzero_exit", proc.stderr.strip() or "codegraph exited unsuccessfully",
                                 returncode=proc.returncode)
+            if mode == "init":
+                exclude_index(cwd)
             output, truncated = _bounded(proc.stdout, _OUTPUT_CAP)
             return json.dumps({"ok": True, "mode": mode, "output": output, "truncated": truncated})
         except subprocess.TimeoutExpired:

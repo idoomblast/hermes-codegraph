@@ -103,14 +103,11 @@ def test_v020_docs_describe_passive_hints_and_preserve_read_file_contract():
     usage_text, usage_norm = loaded["docs/USAGE.md"]
     assert "Instructions from:" in usage_text
     assert r"\n\n---\n\nInstructions from:" in usage_text
-    for profile in (
-        "explorer",
-        "reviewer",
-        "plan-reviewer",
-        "librarian",
-        "oracle",
-    ):
-        assert profile in usage_text, f"docs/USAGE.md missing profile {profile}"
+    # One unindexed notice for every profile; the per-profile split is gone.
+    assert "Every profile receives the same notice" in usage_text
+    assert "mode=init" in usage_text and "`not_a_git_repo`" in usage_text
+    for stale in ("read-only profile:", "native search and read tools", "never suggesting codegraph init"):
+        assert stale not in usage_norm, f"docs/USAGE.md retains the old unindexed notice: {stale}"
     assert (
         "relative" in usage_norm
         and "verified" in usage_norm

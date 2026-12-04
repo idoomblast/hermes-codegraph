@@ -40,7 +40,7 @@ PYTHONDONTWRITEBYTECODE=1 hermes plugins validate .
 - Do not edit the Hermes core tree.
 - CodeGraph never blocks `read_file`, changes its content, or spends a symbol tier on it; it may insert one additive passive `_codegraph_hint` JSON member per session and canonical indexed repo on an eligible first touch from outside the repo's root, excluding config/docs; all other results are byte-identical, including relative paths without a verified effective native base.
 - Do not add `codegraph` to `hermes-webhook`, `hermes-acp`, `hermes-api-server`, `hermes-gateway`, or unknown bundles.
-- Do not add automatic index initialization or automatic synchronization.
+- Do not add automatic index initialization or automatic synchronization: `init` and `sync` run only when an agent calls them.
 - Keep the subprocess wrapper shell-free and resolve `codegraph` from `PATH`.
 - Keep host-specific behavior fail-open and test the fallback path.
 

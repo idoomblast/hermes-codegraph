@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-MODES = ["query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status"]
+MODES = ["query", "explore", "node", "callers", "callees", "impact", "affected", "sync", "status", "init"]
 BIN = "/fake/bin/codegraph"
 
 
@@ -86,7 +86,8 @@ def test_relative_path_lookup_is_resolved_before_changing_child_cwd(cli, tmp_pat
 
 
 @pytest.mark.parametrize("args", [
-    None, [], "", {}, {"mode": "init"}, {"mode": []}, {"extra": 1},
+    None, [], "", {}, {"mode": "uninit"}, {"mode": []}, {"extra": 1},
+    {"mode": "init", "query": "x"},
     {"query": "  "}, {"query": "f\0g"}, {"query": 3}, {"repo": "", "query": "x"},
     *({"mode": mode} for mode in MODES[:7]),
     {"mode": "affected", "query": " \n  "}, {"mode": "status", "query": "x"},
@@ -215,3 +216,104 @@ def test_tool_schema_is_one_function_with_all_modes(cli):
     }
     assert params["properties"]["mode"]["enum"] == MODES
     assert params["properties"]["mode"]["default"] == "query"
+
+
+def test_init_indexes_the_git_root_from_any_subdirectory(cli, tmp_path):
+    _, handler, calls, lookups, _ = cli
+    repo = tmp_path / "repo"
+    nested = repo / "apps" / "web"
+    nested.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    result = json.loads(handler()({"mode": "init", "repo": str(nested)}))
+    assert result == {"ok": True, "mode": "init", "output": "fake output", "truncated": False}
+    assert lookups == ["codegraph"]
+    [(argv, kwargs)] = calls
+    assert argv == [BIN, "init", "--", str(repo)]
+    assert kwargs["cwd"] == str(repo) and kwargs["timeout"] == 600 and kwargs["shell"] is False
+
+
+def test_init_keeps_the_index_out_of_git_status_without_a_tracked_diff(cli, tmp_path):
+    # codegraph's own .codegraph/.gitignore un-ignores itself, so the directory
+    # would show up as untracked. The plugin excludes it locally instead of
+    # editing the repository's tracked .gitignore.
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git" / "info").mkdir(parents=True)
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.write_text("# git ls-files --others --exclude-from=.git/info/exclude\n*.swp")
+    for _ in range(2):
+        assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    assert exclude.read_text().splitlines() == [
+        "# git ls-files --others --exclude-from=.git/info/exclude", "*.swp", ".codegraph/",
+    ]
+    assert not (tmp_path / ".gitignore").exists()
+
+
+def test_init_excludes_through_a_worktree_common_dir(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    common = tmp_path / "main" / ".git"
+    gitdir = common / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert json.loads(handler()({"mode": "init", "repo": str(worktree)}))["ok"]
+    assert (common / "info" / "exclude").read_text().splitlines() == [".codegraph/"]
+
+
+def test_failed_init_leaves_the_exclude_file_alone(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git").mkdir()
+
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, "", "boom")
+
+    assert json.loads(handler(run=run)({"mode": "init", "repo": str(tmp_path)}))["error"]["code"] == "nonzero_exit"
+    assert not (tmp_path / ".git" / "info").exists()
+
+
+def test_init_succeeds_when_the_exclude_file_cannot_be_written(cli, tmp_path, monkeypatch):
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git").write_text("gitdir: /nonexistent/worktrees/x\n")
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+
+
+def test_init_accepts_a_worktree_git_file(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").write_text("gitdir: /example/worktrees/x\n")
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    assert calls[0][0] == [BIN, "init", "--", str(tmp_path)]
+
+
+def test_init_refuses_a_directory_outside_any_git_repository(cli, tmp_path):
+    _, handler, calls, lookups, _ = cli
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = json.loads(handler()({"mode": "init", "repo": str(scratch)}))
+    assert not result["ok"] and result["error"]["code"] == "not_a_git_repo"
+    assert not calls and not lookups
+
+
+def test_init_on_an_indexed_repo_reindexes_that_root(cli, tmp_path):
+    # Re-running init is safe (codegraph rebuilds the same index) and is the
+    # documented recovery for a corrupt database, so it is not refused.
+    _, handler, calls, _, _ = cli
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".codegraph").mkdir()
+    (tmp_path / ".codegraph" / "codegraph.db").touch()
+    sub = tmp_path / "src"
+    sub.mkdir()
+    assert json.loads(handler()({"mode": "init", "repo": str(sub)}))["ok"]
+    assert calls[0][0] == [BIN, "init", "--", str(tmp_path)]
+
+
+def test_init_timeout_is_reported_with_its_own_budget(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    (tmp_path / ".git").mkdir()
+
+    def run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    result = json.loads(handler(run=run)({"mode": "init", "repo": str(tmp_path)}))
+    assert result["error"]["code"] == "timeout"
+    assert "600 seconds" in result["error"]["message"]

@@ -59,28 +59,21 @@ def _term_result():
     return '{"cwd":"/repo","output":"src/a.py:1:load_config","exit_code":0}'
 
 
-def test_resolve_profile_name_prioritizes_session_context_then_environment(load_plugin):
+UNINDEXED_NOTICE = (
+    "This Git repository has no CodeGraph index yet. **You must** call codegraph with "
+    "mode=init once, then use codegraph (query/explore/callers/callees/impact) to explore."
+)
+
+
+def test_unindexed_notice_tells_every_profile_to_init_through_the_tool(load_plugin):
+    # One notice for every profile: init runs through the codegraph tool, so a
+    # profile without a terminal (oracle) can follow it too.
     module = load_plugin("nudge")
-    resolve = module.resolve_profile_name
-    env = {"HERMES_PROFILE": " ORACLE "}
-    context = {"profile_name": " Reviewer ", "profile": "librarian"}
-    assert resolve({"profile_name": " EXPLORER "}, context, environ=env) == "explorer"
-    assert resolve({"profile_name": 42}, context, environ=env) == "reviewer"
-    assert resolve({"profile_name": " "}, {**context, "profile_name": []}, environ=env) == "librarian"
-    assert resolve({}, {"profile": "\t"}, environ=env) == "oracle"
-    assert resolve(None, None, environ={"HERMES_PROFILE": False}) is None
-    for profile in ("explorer", "reviewer", "plan-reviewer", "librarian", "oracle"):
-        for info, ctx, environ in (
-            ({"profile_name": profile}, {}, {}), ({}, {"profile_name": profile}, {}),
-            ({}, {"profile": profile}, {}), ({}, {}, {"HERMES_PROFILE": profile}),
-        ):
-            name = resolve(info, ctx, environ=environ)
-            assert name == profile
-            notice = module.format_unindexed_notice(name)
-            assert "codegraph init" not in notice.lower()
-            assert profile not in notice.lower()
-    for profile in (None, "unknown-profile"):
-        assert "codegraph init" not in module.format_unindexed_notice(profile).lower()
+    assert module.UNINDEXED_NOTICE_TEXT == UNINDEXED_NOTICE
+    assert not hasattr(module, "resolve_profile_name")
+    assert not hasattr(module, "format_unindexed_notice")
+    assert "native search" not in UNINDEXED_NOTICE
+    assert "terminal" not in UNINDEXED_NOTICE.lower()
 
 
 def test_passive_seen_state_is_bounded_atomic_and_not_reset(load_plugin, tmp_path):

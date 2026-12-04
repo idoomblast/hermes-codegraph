@@ -2,12 +2,7 @@
 
 from pathlib import Path
 
-from .nudge import (
-    OBSERVED_STARTUP,
-    UNINDEXED_NOTICE,
-    format_unindexed_notice,
-    resolve_profile_name,
-)
+from .nudge import OBSERVED_STARTUP, UNINDEXED_NOTICE, UNINDEXED_NOTICE_TEXT
 from .paths import RepoStatus, inspect_repo
 
 INDEX_HINT = (
@@ -60,8 +55,7 @@ def render_index_hint(session_info, *, advisory_state=None, inspect=None, index_
                 advisory_state.emit_once(OBSERVED_STARTUP, key, lambda: INDEX_HINT)
             return INDEX_HINT
         if can_record:
-            notice = format_unindexed_notice(resolve_profile_name(session_info))
-            return advisory_state.emit_once(UNINDEXED_NOTICE, key, lambda: notice) or ""
+            return advisory_state.emit_once(UNINDEXED_NOTICE, key, lambda: UNINDEXED_NOTICE_TEXT) or ""
     except Exception:
         return ""
     return ""

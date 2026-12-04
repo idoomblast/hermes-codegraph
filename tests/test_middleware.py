@@ -512,8 +512,8 @@ def test_registered_prompt_and_result_share_unindexed_advisory_dedupe(
             assert set(annotated) - set(json.loads(result)) == {"_codegraph_hint"}
             notice = annotated["_codegraph_hint"]
             assert render("s") == ""
-        assert "no CodeGraph index" in notice and "native search and read" in notice
-        assert "codegraph init" not in notice.lower() and "oracle" not in notice.lower()
+        assert "no CodeGraph index" in notice and "mode=init" in notice
+        assert "native search" not in notice and "oracle" not in notice.lower()
         assert render("s", alias) == ""
         assert call("s") is result
         assert render("new", alias) == notice

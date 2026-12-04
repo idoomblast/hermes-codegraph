@@ -77,3 +77,66 @@ def find_indexed_repo(anchor):
     if status is not None and status.indexed:
         return status.root
     return None
+
+
+def find_git_root(anchor):
+    """The nearest enclosing Git working tree (``.git`` directory or worktree file), or None.
+
+    Unlike ``inspect_repo`` this does not stop at an index marker: ``init``
+    always indexes the repository root, never a subdirectory that happens to
+    hold a stray index.
+    """
+    directory = Path(anchor).expanduser().resolve()
+    if directory.is_file():
+        directory = directory.parent
+    while directory != directory.parent:
+        git = directory / ".git"
+        if git.is_file() or git.is_dir():
+            return directory
+        directory = directory.parent
+    return None
+
+
+_EXCLUDE_LINE = ".codegraph/"
+
+
+def _git_common_dir(root):
+    """The repository's shared Git directory (where ``info/exclude`` lives), or None."""
+    git = Path(root) / ".git"
+    if git.is_dir():
+        return git
+    text = git.read_text(encoding="utf-8").strip()
+    if not text.startswith("gitdir:"):
+        return None
+    gitdir = Path(text[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = Path(root) / gitdir
+    commondir = gitdir / "commondir"
+    if commondir.is_file():
+        common = Path(commondir.read_text(encoding="utf-8").strip())
+        return (common if common.is_absolute() else gitdir / common).resolve()
+    return gitdir.resolve()
+
+
+def exclude_index(root):
+    """Keep ``.codegraph/`` out of ``git status`` through the local, untracked exclude file.
+
+    ``codegraph init`` writes ``.codegraph/.gitignore`` that ignores everything
+    except itself, so the directory still shows as untracked. ``info/exclude``
+    is never committed, so this leaves no diff in the repository. Best effort:
+    a failure here never fails the init that already succeeded.
+    """
+    try:
+        common = _git_common_dir(root)
+        if common is None or not common.is_dir():
+            return
+        exclude = common / "info" / "exclude"
+        current = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        if _EXCLUDE_LINE in current.splitlines():
+            return
+        exclude.parent.mkdir(exist_ok=True)
+        separator = "" if not current or current.endswith("\n") else "\n"
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write(f"{separator}{_EXCLUDE_LINE}\n")
+    except (OSError, UnicodeDecodeError):
+        return

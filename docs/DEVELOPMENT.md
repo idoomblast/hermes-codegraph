@@ -9,7 +9,7 @@ This page is for contributors and maintainers. User-facing behavior lives in the
 - Keep `read_file` as the way to read a file end to end: `read_file` is never blocked and file content remains unchanged, with at most one passive first-touch `_codegraph_hint` JSON member added on eligible reads outside the startup root.
 - Distinguish unindexed Git repositories (`.git` directory or worktree file) with a one-time status notice from silent non-Git directories.
 - Fail open. A missing CLI, timeout, bad path, malformed payload, or incompatible host must not break a normal search or plugin load.
-- Never auto-initialize or auto-sync an index. Index lifecycle remains explicit.
+- Never auto-initialize or auto-sync an index. Index lifecycle remains explicit: `init` and `sync` run only when an agent calls those modes.
 
 ## Repository layout
 
@@ -52,7 +52,8 @@ If the tool handle is `None`, middleware is still recorded, but as a pure passth
 - `sync` and `status` reject `query`; `node` and `affected` require `query` and/or `path`.
 - The working directory is an explicit `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd.
 - `codegraph` is resolved with `shutil.which` on every call. Do not hardcode an absolute path.
-- `explore` has a 30-second timeout; every other mode has 10 seconds.
+- `init` has a 600-second timeout and `explore` 30 seconds; every other mode has 10 seconds.
+- `init` resolves the selected directory to its enclosing Git root with `find_git_root` (which, unlike `inspect_repo`, does not stop at an index marker) and refuses a directory outside any Git repository with `not_a_git_repo`. After a successful run, `exclude_index` appends `.codegraph/` once to the common Git directory's `info/exclude` (following a worktree's `gitdir` and `commondir`), best effort and never failing the call.
 - Output is capped at 24,000 characters and diagnostics at 1,024 characters.
 - All failures return a structured JSON error; no exception escapes the handler.
 
@@ -77,7 +78,7 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
 
 - `render_index_hint` resolves the session cwd with `inspect_repo`, the same walk-up the tool path and `NudgePolicy` use: it climbs to the first `.codegraph/codegraph.db` marker and stops at a `.git` boundary. A cwd anywhere inside the working tree (`apps/web`, a nested package, the repo root) therefore reports that repository as indexed. A nested Git repository is a different repository and gets its own verdict.
 - On an indexed verdict it records `(session_id, repository root)` in `AdvisoryState` bucket `observed_startup` and returns the stable five-line `INDEX_HINT` (a `# Exploring Codebase (MANDATORY)` heading, then four lines). The key is the resolved root, not the raw cwd, so sibling subdirectories share one advisory and the key matches the `(session_id, repo)` keys the result policy checks with `unless_seen=observed_startup`. It does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
-- On an unindexed `.git` verdict (directory or worktree file) it emits a one-time profile-aware status notice via `unindexed_notice` (without suggesting `codegraph init`), keyed the same way. Non-Git directories return `""`.
+- On an unindexed `.git` verdict (directory or worktree file) it emits `UNINDEXED_NOTICE_TEXT` once via `unindexed_notice` (call `codegraph` with `mode=init`, then explore with it; the same text for every profile), keyed the same way. Non-Git directories return `""`.
 - Probe errors are silent (`""`).
 - A callable prompt section is not available under `plugins.isolation: host`. The hint is expected only with `in_process` isolation.
 
@@ -112,7 +113,7 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
   4. Reject results already containing `_codegraph_nudge` or `_codegraph_hint`, or recognizable error/approval/background payloads (`error`, `success is False`, `ok is False`, `approval_required`/`blocked`/`running`, non-0/1 `exit_code`, or `exit_code != 0` on `read_file` and shell reads).
   5. Splice `f"{json.dumps(field)}: {json.dumps(note)}"` directly at `close` (`result[:close] + (", " if parsed else "") + member + result[close:]`), preserving every original byte before and after `close` (including the trailing `agents-md-injector` footer verbatim).
 - **Routing and budgets:**
-  - Unindexed Git repo (`inspect_repo` finds `.git` without `.codegraph/codegraph.db`): emit `_codegraph_hint` once via `unindexed_notice` for `search_files` and static `terminal` read/search calls (even when `codegraph` binary is absent on `PATH`), using `format_unindexed_notice(profile_name)`. Non-Git paths and unindexed native `read_file` stay silent.
+  - Unindexed Git repo (`inspect_repo` finds `.git` without `.codegraph/codegraph.db`): emit `_codegraph_hint` once via `unindexed_notice` for `search_files` and static `terminal` read/search calls (even when `codegraph` binary is absent on `PATH`), using `UNINDEXED_NOTICE_TEXT`. Non-Git paths and unindexed native `read_file` stay silent.
   - Indexed repo (requires `codegraph` on `PATH`): emit `_codegraph_hint` once via `indexed_passive` on eligible native `read_file` (outside startup root, unseen in `observed_startup`), shell reads (`_READ_HINT`), or cross-repo searches (outside startup root, unseen in `observed_startup`), without spending a symbol tier.
   - Otherwise, if the search names a qualifying non-config ASCII identifier or identifier alternation (`search_files` or terminal search; the first alternative's last name part is the routed symbol), apply `_codegraph_nudge` (`T1`/`T2`/`T3`) capped at `_CAP = 3` per `(session_id, canonical_repo)` in `NudgePolicy._cache` (capacity 1,024 + 65,536-bit tombstone bitset) and emit one INFO `nudge_fired` log event.
 - Fail open: if policy evaluation or splicing fails, return the original result unchanged.
@@ -150,7 +151,7 @@ Use disposable temporary directories (with temporary `.codegraph/codegraph.db` o
 3. Run an eligible absolute first-touch `read_file` outside the startup root in a temporary indexed repo; confirm `content` is unchanged and one `_codegraph_hint` is added without spending a symbol tier.
 4. Run a relative `read_file` without a host-supplied `native_read_base`; confirm the result is byte-identical.
 5. Run a qualifying single-symbol `search_files` and a piped terminal search (`cd repo && rg -n -A 3 Widget src | head -40`) in the temporary indexed repo; confirm complete JSON plus `_codegraph_nudge` (and preserved `\n\n---\n\nInstructions from:` footer when present).
-6. Confirm a first touch in a temporary unindexed Git repo emits `_codegraph_hint` without mentioning `codegraph init`, while a non-Git scratch directory stays silent.
+6. Confirm a first touch in a temporary unindexed Git repo emits `_codegraph_hint` telling the agent to call `mode=init`, that the call builds `.codegraph/codegraph.db` at the Git root, and that a non-Git scratch directory stays silent and refuses `init`.
 7. Confirm editing a file does not trigger an automatic `codegraph sync` or `codegraph init`.
 
 ## Compatibility and failure modes
@@ -161,7 +162,7 @@ Use disposable temporary directories (with temporary `.codegraph/codegraph.db` o
 | `plugins.isolation: host` | In-process eager change and callable prompt hint are unavailable; tool remains a normal plugin tool. |
 | Immutable core container or changed private interface | Adapter logs once, rolls back partial changes, leaves the tool deferred. |
 | Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders for the cwd and any repo-root walk-up from it; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to `_CAP = 3`. |
-| Unindexed Git repo (`.git` dir or worktree file) | Startup/first-touch emits one-time passive status notice (`_codegraph_hint` or prompt notice), even if `codegraph` CLI is absent; never suggests `codegraph init`; `sync` returns `not_indexed`. |
+| Unindexed Git repo (`.git` dir or worktree file) | Startup/first-touch emits one-time passive status notice (`_codegraph_hint` or prompt notice), even if `codegraph` CLI is absent; tells the agent to call `mode=init`; `sync` returns `not_indexed`. |
 | Non-Git / scratch directory | No prompt hint, no `_codegraph_hint`, and no `_codegraph_nudge`; all native results stay byte-identical. |
 | Missing `codegraph` binary | Tool returns `binary_missing`; unindexed Git status notices still work; indexed `_codegraph_hint` and `_codegraph_nudge` are suppressed. |
 | Non-zero CLI exit or timeout | Structured error; search and other tools are unaffected. |

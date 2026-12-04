@@ -6,17 +6,17 @@ The plugin is a thin wrapper around the `codegraph` CLI. It has no Python runtim
 
 ## What's new in v0.2.0
 
-- **ID-001 — Repository status inspection:** `inspect_repo` distinguishes indexed repositories (`.codegraph/codegraph.db`), unindexed Git repositories (`.git` directory or worktree file), and silent non-Git directories without automatic initialization or synchronization.
+- **ID-001 — Repository status inspection:** `inspect_repo` distinguishes indexed repositories (`.codegraph/codegraph.db`), unindexed Git repositories (`.git` directory or worktree file), and silent non-Git directories without automatic initialization or synchronization (an index is built only when an agent calls `mode="init"`).
 - **ID-002 — Static shell inspection:** static shell parsing handles `cd`/`pushd` chains, allowlisted wrappers (`env`, `timeout`, `sudo`, `nice`, `ionice`, `time`, `command`, `exec`, `nohup`, `builtin`), stdin-only filter pipelines (such as `| head -40`), and read-only viewers (`cat`, `head`, `tail`, `sed`, `awk`, `less`, `more`, `bat`, `nl`) alongside `grep`/`rg`/`ag`/`ack`.
 - **ID-003 — Lossless JSON splice with footer preservation:** `raw_decode` splices `_codegraph_nudge` or `_codegraph_hint` before the closing brace without reserializing existing fields, preserving `agents-md-injector` `\n\n---\n\nInstructions from:` footers verbatim.
-- **ID-004 — Passive first-touch hints (`_codegraph_hint`):** advises once per session and canonical repository when touching an indexed repo from outside the startup root (or an unindexed Git repo with a profile-aware status notice), without blocking `read_file`, changing its content, or spending a symbol nudge tier.
+- **ID-004 — Passive first-touch hints (`_codegraph_hint`):** advises once per session and canonical repository when touching an indexed repo from outside the startup root (or an unindexed Git repo with a notice to call `mode="init"`), without blocking `read_file`, changing its content, or spending a symbol nudge tier.
 
 ## Requirements
 
 - Hermes Agent with plugin support for tools and middleware.
 - Python 3.9 or newer.
 - The [CodeGraph CLI](https://github.com/colbymchenry/codegraph) on the Hermes process `PATH` (for example: `npm install -g @colbymchenry/codegraph`) for indexed `codegraph` operations and indexed hints; unindexed Git status notices work even without the CLI.
-- A repository initialized with `codegraph init` for indexed operations (`query`, `explore`, `node`, `callers`, `callees`, `impact`, `affected`, `sync`). Unindexed Git repositories can still receive an optional passive status notice, while non-Git directories stay silent.
+- An index for indexed operations (`query`, `explore`, `node`, `callers`, `callees`, `impact`, `affected`, `sync`). Agents build it themselves with `mode="init"` inside a Git repository; unindexed Git repositories receive a one-time notice telling them to, while non-Git directories stay silent.
 
 Check the CLI and the index:
 
@@ -49,16 +49,17 @@ hermes tools list | grep codegraph
 
 The first command should show `enabled`; the second should list `codegraph` as an enabled tool. In a new CLI/TUI session the tool is in the base tool list, not behind `tool_search`.
 
-## Index a repository (operator-only)
+## Index a repository
 
-Operator-only manual setup (never sent to agents and not for read-only profiles — the plugin performs no automatic `codegraph init` or `codegraph sync`):
+An agent indexes an unindexed Git repository by calling the tool with `mode="init"`; no terminal is needed, so every profile with the `codegraph` tool can do it. The plugin never starts one on its own: the unindexed notice only tells the agent to call it. An operator can do the same from a shell:
 
 ```sh
 cd /path/to/repo
 codegraph init .
-printf '\n.codegraph/\n' >> .gitignore
 codegraph status .
 ```
+
+After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself.
 
 Run `codegraph sync .` after larger edits, or call the tool with `mode="sync"` on an already indexed repository.
 
@@ -81,8 +82,9 @@ Ask Hermes to use `codegraph`, or call the tool directly with JSON arguments:
 | `affected` | Find effects of explicit changed files. | `query` newline-separated paths and/or `path` |
 | `sync` | Sync an existing local index. | none |
 | `status` | Report index status for a directory. | none |
+| `init` | Build an index at the enclosing Git repository root. | none |
 
-Only these fields are accepted: `mode`, `query`, `repo`, and `path`. Values must be non-empty strings without NUL bytes; unknown fields are rejected. `sync` and `status` do not accept `query`.
+Only these fields are accepted: `mode`, `query`, `repo`, and `path`. Values must be non-empty strings without NUL bytes; unknown fields are rejected. `sync`, `status`, and `init` do not accept `query`. `init` indexes the root of the Git repository that encloses the selected directory and refuses a directory outside any Git repository (`not_a_git_repo`).
 
 The working directory is selected in this order: `repo`, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then `path` (its parent when it is a file), then the process cwd. A gateway keeps `TERMINAL_CWD` at its launch directory for the whole process, so the session-scoped cwd outranks it. Relative paths resolve from the selected directory; `~` in these tool arguments expands from the gateway process `HOME` (the search classifier below never expands `~` in the commands and arguments it reads). An index is identified by `.codegraph/codegraph.db`, not by the `.codegraph` directory name alone.
 
@@ -122,7 +124,7 @@ Failures return `ok:false` with an error code and message:
 {"ok":false,"mode":"query","error":{"code":"not_indexed","message":"..."}}
 ```
 
-Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `binary_missing`, `timeout`, `nonzero_exit`, and `execution_error`. The timeout is 30 seconds for `explore` and 10 seconds for every other mode. Output is capped at 24,000 characters; diagnostics are capped at 1,024 characters. A capped output ends with `[codegraph output truncated]`.
+Error codes are `invalid_arguments`, `invalid_cwd`, `not_indexed`, `not_a_git_repo`, `binary_missing`, `timeout`, `nonzero_exit`, and `execution_error`. The timeout is 600 seconds for `init`, 30 seconds for `explore`, and 10 seconds for every other mode. Output is capped at 24,000 characters; diagnostics are capped at 1,024 characters. A capped output ends with `[codegraph output truncated]`.
 
 ## Session prompt hint and passive first-touch discovery
 
@@ -136,7 +138,7 @@ Use read_file for full-file context.
 Use search_files or rg only for non-code files (*.md, *.yaml, *.json) or after codegraph returns nothing.
 ```
 
-If the startup directory is an unindexed Git repository, `codegraph.index-hint` emits a one-time status notice instead (never suggesting `codegraph init`), while non-Git directories stay silent. The hint is registered only when the host exposes a system prompt section API, and does not probe the filesystem again when core reuses the frozen startup prompt.
+If the startup directory is an unindexed Git repository, `codegraph.index-hint` emits a one-time notice instead, telling the agent to call `mode="init"` and then explore with `codegraph`, while non-Git directories stay silent. The hint is registered only when the host exposes a system prompt section API, and does not probe the filesystem again when core reuses the frozen startup prompt.
 
 Across repositories in the same session, eligible first-touch `read_file`, `search_files`, or `terminal` read/search calls outside the startup root can insert one passive `_codegraph_hint` JSON member per session and canonical repository (or a one-time unindexed Git notice; non-Git paths stay silent). On current Hermes hosts, passive first-touch discovery on `read_file` requires an absolute path (relative `read_file` paths remain byte-identical unless the host supplies a verified effective base). `read_file` is never blocked and file content remains unchanged.
 
@@ -152,7 +154,7 @@ See [docs/USAGE.md](docs/USAGE.md#search-nudge) for the exact grammar, passive h
 
 - `plugins.isolation: in_process` is the supported mode for eager registration and the prompt hint.
 - Eager registration uses private Hermes core surfaces. If those surfaces change, the plugin logs one warning and leaves the tool as a normal deferred plugin tool; it does not fail plugin load.
-- The plugin never starts an MCP server, needs no daemon, and does not auto-initialize or auto-sync an index.
+- The plugin never starts an MCP server, needs no daemon, and does not auto-initialize or auto-sync an index (`init` and `sync` run only when an agent calls them).
 - `read_file` is never blocked and file content remains unchanged; only eligible absolute first-touch native reads outside the startup root may receive one passive `_codegraph_hint` member on current Hermes.
 - Hosted isolation cannot apply an in-process change to the main process, so the eager tool and prompt hint are not expected there.
 

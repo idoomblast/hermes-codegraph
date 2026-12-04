@@ -279,8 +279,9 @@ def test_unindexed_git_prompt_is_status_only_deduped_per_session_root(
         assert render(str(first)) == ""
     hint = render(str(first))
     assert 0 < len(hint) < 400
-    assert "no CodeGraph index" in hint and "native search and read" in hint
-    assert all(token not in hint.lower() for token in ("codegraph init", profile, "private-session"))
+    assert "no CodeGraph index" in hint and "mode=init" in hint
+    assert "native search" not in hint
+    assert all(token not in hint.lower() for token in (profile, "private-session"))
     assert render(str(first)) == render(str(second)) == render(str(child)) == ""
     assert render(str(second), "new-session") == render(str(other)) == hint
     assert render(str(parent)) == render(str(parent)) == "\n".join(HINT_LINES)

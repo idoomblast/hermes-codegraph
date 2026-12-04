@@ -11,14 +11,14 @@ Success criteria:
 - `codegraph` calls replace symbol-search loops in indexed repositories.
 - `search_files` and qualifying terminal symbol lookups in indexed repositories may receive an advisory `_codegraph_nudge` (up to `_CAP = 3`), with no hard block.
 - Native `read_file` is never blocked, file content remains unchanged, and no symbol tier is spent on it; only one additive passive `_codegraph_hint` JSON member may be inserted per session and canonical indexed repo on an eligible first touch outside the startup root (with a verified effective base required for relative paths).
-- Unindexed Git repositories (`.git` directory or worktree file) may receive a one-time passive status notice without suggesting `codegraph init`, while non-Git directories stay silent.
+- Unindexed Git repositories (`.git` directory or worktree file) receive a one-time notice telling the agent to call `codegraph` with `mode=init`, while non-Git directories stay silent.
 
 ## Hard constraints
 
 1. **No edits to the Hermes core tree.** The plugin lives in its own repository and integrates through the documented `ctx` surface.
-2. **One eager tool, not many.** Tool schemas are sent on every API call. The tool is `codegraph(mode=..., query=..., path=..., repo=...)` with modes `query`, `explore`, `node`, `callers`, `callees`, `impact`, `affected`, `sync`, and `status`.
+2. **One eager tool, not many.** Tool schemas are sent on every API call. The tool is `codegraph(mode=..., query=..., path=..., repo=...)` with modes `query`, `explore`, `node`, `callers`, `callees`, `impact`, `affected`, `sync`, `status`, and `init`.
 3. **Narrow `read_file` invariant.** `read_file` is never blocked, its `content` and existing fields remain unchanged, and no symbol nudge tier is spent on it. At most one additive passive `_codegraph_hint` JSON member may be inserted per `(session_id, canonical_repo)` on an eligible first-touch source read outside the session's startup root (excluding config/docs). Relative `read_file` paths remain byte-identical unless the host supplies a verified effective native base (`native_read_base` defaults to `None` in `register`).
-4. **No automatic `codegraph init` or `codegraph sync`.** `inspect_repo` detects `.codegraph/codegraph.db` (file) or `.git` (directory or worktree file). Unindexed Git repositories may emit a one-time status notice (`Continue with native search and read tools.`, or `Read-only profile: continue with native search and read tools.` for read-only profiles) without mentioning `codegraph init`; non-Git repositories stay silent.
+4. **No automatic `codegraph init` or `codegraph sync`.** The plugin runs `init` and `sync` only when an agent calls those modes. `inspect_repo` detects `.codegraph/codegraph.db` (file) or `.git` (directory or worktree file). Unindexed Git repositories emit a one-time notice, identical for every profile, telling the agent to call `codegraph` with `mode=init` and then explore with it; `init` indexes the enclosing Git root and refuses a directory outside any Git repository. Non-Git repositories stay silent.
 5. **Fail open.** A missing CLI, non-zero exit, timeout, malformed payload, or exception returns the original tool result or a structured error, never a broken result.
 6. **No hard blocking by default.** Any blocking behavior would require an explicit opt-in configuration flag that defaults off. v0.2 does not implement one.
 7. **Python 3.9+ compatible source.** The host may run a newer interpreter, but the plugin stays portable with zero third-party runtime dependencies (`dependencies = []`).
@@ -31,7 +31,7 @@ Success criteria:
 - Registered with `ctx.register_tool(...)`, toolset `codegraph`.
 - Subprocess wrapper around `codegraph`, resolved through `PATH` with `shutil.which`. Never hardcode an absolute path.
 - Working directory: an explicit `repo` first, then the session's declared cwd (the host's pinned runtime cwd, when the host pins one), then `TERMINAL_CWD`, then an explicit `path` argument, then the process cwd. `TERMINAL_CWD` is process-global and a gateway keeps it at its launch directory, so the session-scoped value must outrank it or a session working elsewhere inspects the wrong tree.
-- Per-call timeout: 30 seconds for `explore`, 10 seconds otherwise. Output and diagnostics are capped.
+- Per-call timeout: 600 seconds for `init`, 30 seconds for `explore`, 10 seconds otherwise. Output and diagnostics are capped.
 - `sync` and `status` are cheap; `explore` returns the richest payload.
 
 ### B. Eager registration
@@ -61,7 +61,7 @@ The webhook selection retains exactly `web_search`, `web_extract`, `vision_analy
 
 - `ctx.register_system_prompt_section("codegraph.index-hint", content, ...)` with `content` as a callable receiving session info (`cwd`, `profile_name`, `session_id`, and similar), sharing one `AdvisoryState` instance with the middleware policy.
 - Exact-cwd indexed startup: emit the five-line imperative `INDEX_HINT` (a `# Exploring Codebase (MANDATORY)` heading, then four lines) when `<session cwd>/.codegraph/codegraph.db` exists as a file, and record `(session_id, canonical_cwd)` in `AdvisoryState` (`observed_startup`) so passive first-touch hints do not duplicate the startup notice for that same repo. The wording is deliberately imperative ("**You must** call codegraph ... BEFORE search_files, grep, or rg") because weak advisory phrasing loses to core harness directives that tell the model to locate code with `search_files`.
-- Unindexed Git startup: if `cwd` is not directly indexed, walk up via `inspect_repo(cwd)`; if an unindexed `.git` root (directory or worktree file) is found, emit the profile-aware unindexed Git notice once per `(session_id, root)` in `unindexed_notice`. Non-Git directories return empty (`""`).
+- Unindexed Git startup: if `cwd` is not directly indexed, walk up via `inspect_repo(cwd)`; if an unindexed `.git` root (directory or worktree file) is found, emit the unindexed Git notice (call `codegraph` with `mode=init`) once per `(session_id, root)` in `unindexed_notice`. Non-Git directories return empty (`""`).
 - Keep under 400 characters; the host section budget is 4,000 characters each and 8,000 total.
 - Position is `after_memory`, the only supported value today.
 - Known limitation: a callable section is opaque under `plugins.isolation: host`. The supported host configuration is `in_process`.
@@ -98,7 +98,7 @@ Minimum contracts:
 1. The tool schema contains every mode and one handler dispatch test per mode, using a fake CLI subprocess.
 2. Timeout, non-zero exit, and missing-binary paths return structured errors and never raise.
 3. `force_eager` makes a registered tool non-deferrable and visible under `hermes-cli`, is idempotent, tolerates missing private attributes, and clears both caches.
-4. `render_index_hint` returns `INDEX_HINT` for a cwd anywhere inside an indexed working tree (repo root or a subdirectory, resolved by the same `inspect_repo` walk-up the tool path uses, keyed on the repository root), emits a deduplicated unindexed Git notice once (without suggesting `codegraph init`), and returns empty for non-Git or invalid cwds.
+4. `render_index_hint` returns `INDEX_HINT` for a cwd anywhere inside an indexed working tree (repo root or a subdirectory, resolved by the same `inspect_repo` walk-up the tool path uses, keyed on the repository root), emits a deduplicated unindexed Git notice once (telling the agent to call `mode=init`), and returns empty for non-Git or invalid cwds.
 5. Static shell inspection handles allowlisted wrappers, logical `cd`/`pushd` chains, stdin-only filter pipelines, read-only viewers, and dialect-aware identifier alternations, while rejecting expansions, non-symbol search legs, conflicting grep matchers, unsupported redirections, config/docs targets, symlink repo escapes, and unsafe `exec`/FD/glob constructs. It never expands `~` in a command or tool argument, so a `~` word skips the call (also a `workdir` or `search_files` `path` starting with `~`); a `~` in `TERMINAL_CWD`, which is not a tool argument, expands from the process `HOME` as the host expands it on the local backend.
 6. Middleware adds `_codegraph_hint` at most once per `(session, repo)` on eligible first-touch reads/searches without spending symbol tiers, requires a verified native base for relative `read_file` paths, adds `_codegraph_nudge` up to `_CAP = 3` for qualifying symbol searches, resets streak on `codegraph`, preserves `\n\n---\n\nInstructions from:` footers verbatim via `raw_decode`, and passes through failed or ineligible results unchanged.
 7. Two middlewares both see and modify the result, pinning the compose order the host guarantees.
@@ -122,4 +122,4 @@ Runtime proof: start a fresh Hermes session in an indexed repository and confirm
 - No network calls.
 - No dependency on a running `codegraph` daemon; the CLI is stateless.
 - No MCP server is required or configured by this plugin.
-- No automatic index initialization or automatic synchronization.
+- No automatic index initialization or automatic synchronization; `init` and `sync` run only on an explicit tool call.

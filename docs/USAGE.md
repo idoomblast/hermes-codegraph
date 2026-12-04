@@ -17,6 +17,7 @@ The tool has one JSON schema. `mode` defaults to `query`.
 | `affected` | `query` newline-separated paths and/or `path` | Find effects of explicit changed files. Files are normalized and deduplicated in order; there is no implicit VCS scan. |
 | `sync` | none | Sync an existing local index. A nested cwd resolves to its indexed root without crossing an unindexed checkout boundary. |
 | `status` | none | Report index status for the selected directory. |
+| `init` | none | Build an index at the root of the Git repository enclosing the selected directory. |
 
 Examples:
 
@@ -46,7 +47,7 @@ Examples:
 
 ## Arguments and working directory
 
-The accepted fields are `mode`, `query`, `repo`, and `path`. All supplied fields must be non-empty strings without NUL bytes. Extra fields are rejected. `sync` and `status` do not accept `query`.
+The accepted fields are `mode`, `query`, `repo`, and `path`. All supplied fields must be non-empty strings without NUL bytes. Extra fields are rejected. `sync`, `status`, and `init` do not accept `query`.
 
 The working directory is selected in this order:
 
@@ -62,7 +63,9 @@ An invalid selected directory is an error; it is not a reason to try another rep
 
 An index is identified by a `.codegraph/codegraph.db` file, not just the `.codegraph` directory name. An unindexed Git repository is identified by a `.git` directory or worktree file.
 
-The CLI runs without a shell or stdin. The timeout is 30 seconds for `explore` and 10 seconds for every other mode.
+`init` walks up from the selected directory to the nearest `.git` directory or worktree file and indexes that root (re-running it on an indexed repository rebuilds the index). A directory outside any Git repository is refused with `not_a_git_repo` before the CLI starts. After a successful `init` the plugin appends `.codegraph/` once to the repository's local `.git/info/exclude` (the common Git directory for a worktree) so the index stays out of `git status` without a tracked diff; a failure to write it never fails the init.
+
+The CLI runs without a shell or stdin. The timeout is 600 seconds for `init`, 30 seconds for `explore`, and 10 seconds for every other mode.
 
 ## Output contract
 
@@ -85,6 +88,7 @@ Error codes:
 | `invalid_arguments` | The argument object is malformed or a required field is missing. |
 | `invalid_cwd` | The selected working directory is not a directory. |
 | `not_indexed` | `sync` could not find an existing index. |
+| `not_a_git_repo` | `init` was called outside any Git repository. |
 | `binary_missing` | `codegraph` is not on `PATH`. |
 | `timeout` | The CLI exceeded the mode timeout. |
 | `nonzero_exit` | The CLI exited unsuccessfully. The error includes `returncode`. |
@@ -109,7 +113,7 @@ The startup section is rendered from the session's logical working directory:
   ```
 
   It also records `(session_id, repository root)` in `observed_startup` so later cross-repo passive hints do not repeat the notice for that root, and sibling subdirectories of one repository share a single advisory.
-- **Unindexed Git startup:** when the walk-up finds an unindexed `.git` root (directory or worktree file) and no index, `codegraph.index-hint` emits a one-time status notice (`Continue with native search and read tools.`, or `Read-only profile: continue with native search and read tools.` for read-only profiles), never suggesting `codegraph init`. A nested Git repository inside an indexed working tree is a different repository: it gets the status notice, not the parent's indexed hint.
+- **Unindexed Git startup:** when the walk-up finds an unindexed `.git` root (directory or worktree file) and no index, `codegraph.index-hint` emits a one-time notice telling the agent to build the index through the tool: `This Git repository has no CodeGraph index yet. **You must** call codegraph with mode=init once, then use codegraph (query/explore/callers/callees/impact) to explore.` A nested Git repository inside an indexed working tree is a different repository: it gets the status notice, not the parent's indexed hint.
 - **Non-Git or invalid cwd:** an unindexed non-Git directory, missing/relative/invalid cwd, or probe error produces `""` (silent). The check does not consult `TERMINAL_CWD`, the process cwd, or the CLI.
 
 Core renders plugin prompt sections once when a new session's prompt is first built and persists the result verbatim. Later turns reuse the frozen startup snapshot. However, a frozen startup snapshot does not prevent a new first-touch `_codegraph_hint` in a different repository root later in the same session.
@@ -128,11 +132,8 @@ When a session touches a repository via `read_file`, `search_files`, or a qualif
   - Indexed `_codegraph_hint` requires `codegraph` on `PATH` and does not spend a `_CAP = 3` symbol tier.
 - **Unindexed Git status notice (`_codegraph_hint`):**
   - On `search_files` or a qualifying terminal read/search inside an unindexed Git repository (`.git` directory or worktree file, even when `codegraph` is not on `PATH`), the plugin emits one status notice per `(session_id, canonical_repo)`.
-  - The 5 named read-only profiles (`explorer`, `reviewer`, `plan-reviewer`, `librarian`, `oracle`) receive:
-    `This Git repository has no CodeGraph index yet. Read-only profile: continue with native search and read tools.`
-  - Other or unspecified profiles receive:
-    `This Git repository has no CodeGraph index yet. Continue with native search and read tools.`
-  - Neither notice mentions `codegraph init` or automatic initialization/synchronization.
+  - Every profile receives the same notice as the startup section: call `codegraph` with `mode=init` once, then explore with `codegraph`. `init` runs through the tool, so a profile without a terminal can follow it.
+  - The notice never starts an index itself; the plugin performs no automatic initialization or synchronization.
 - **Non-Git directories:** paths outside any `.codegraph/codegraph.db` or `.git` boundary stay silent with no `_codegraph_hint` and no `_codegraph_nudge`.
 
 ### Passive scopes for native `read_file`
@@ -231,5 +232,5 @@ The plugin registers one `tool_execution` callback via `ctx.register_middleware`
 - Eager registration mutates private Hermes core containers in place. If the host container is immutable or an interface is incompatible, the adapter logs once and leaves the tool as a normal deferred plugin tool.
 - Hosted isolation cannot apply an in-process change to the main Hermes process.
 - An explicit `tools.tool_search.defer: [codegraph]` still takes precedence over eager registration.
-- The plugin does not start an MCP server, need a daemon, auto-initialize an index, or auto-sync after edits.
+- The plugin does not start an MCP server, need a daemon, auto-initialize an index, or auto-sync after edits (`init` and `sync` run only when an agent calls them).
 - `read_file` is never blocked, file content remains unchanged, and relative native reads remain byte-identical unless the host provides a verified effective base.
