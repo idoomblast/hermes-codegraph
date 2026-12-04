@@ -1,11 +1,8 @@
 """Resolve tool paths without changing the process working directory."""
 
 import contextlib
-import fcntl
-import hashlib
 import os
 import stat
-import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -151,6 +148,11 @@ def _git_common_dir(root):
         return None
     if not gitdir.is_absolute():
         gitdir = Path(root) / gitdir
+    try:
+        if not stat.S_ISREG(os.lstat(gitdir / "HEAD").st_mode):
+            return None
+    except OSError:
+        return None  # Git refuses a gitdir without HEAD, so the plugin does too
     commondir = gitdir / "commondir"
     if commondir.is_file():
         common = _pointer(commondir)
@@ -223,10 +225,11 @@ class IndexLocationError(Exception):
 def index_plan(root):
     """``"init"`` for a root without a database, ``"index"`` to rebuild an existing one.
 
-    Never follows links: a tracked ``.codegraph`` symlink survives ``git clone``,
-    and following it would create, or delete and rebuild, another repository's
-    index. Anything that is not a real directory holding a regular database
-    file raises ``IndexLocationError``.
+    Never follows links: a tracked ``.codegraph`` symlink, or a link inside it,
+    survives ``git clone``, and following it would create, or delete and rebuild,
+    another repository's index, or write outside the repository. Anything other
+    than a real directory of regular files and directories raises
+    ``IndexLocationError``.
     """
     location = Path(root) / ".codegraph"
     try:
@@ -235,13 +238,20 @@ def index_plan(root):
         return "init"
     if not stat.S_ISDIR(mode):
         raise IndexLocationError(f"{location} is not a directory")
-    try:
-        mode = os.lstat(location / "codegraph.db").st_mode
-    except FileNotFoundError:
-        return "init"
-    if not stat.S_ISREG(mode):
-        raise IndexLocationError(f"{location / 'codegraph.db'} is not a regular file")
-    return "index"
+    # codegraph writes into this directory by name and follows links
+    # (`.gitignore`, `codegraph.db-wal`, `codegraph.lock`, ...), and a tracked
+    # link in it survives `git clone`. Every entry must be a real file or directory.
+    database = False
+    with os.scandir(location) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not (entry.is_file(follow_symlinks=False)
+                                          or entry.is_dir(follow_symlinks=False)):
+                raise IndexLocationError(f"{location / entry.name} is not a regular file or directory")
+            if entry.name == "codegraph.db":
+                if not entry.is_file(follow_symlinks=False):
+                    raise IndexLocationError(f"{location / entry.name} is not a regular file")
+                database = True
+    return "index" if database else "init"
 
 
 _CLI_LOCK_STALE_SECONDS = 120  # codegraph's own FileLock.STALE_TIMEOUT_MS
@@ -276,34 +286,27 @@ def cli_lock_holder(root):
     return pid
 
 
-def default_lock_dir():
-    """A per-user directory for the plugin's cross-process init locks."""
-    return os.path.join(tempfile.gettempdir(), f"hermes-codegraph-{os.getuid()}")
-
-
 class BusyError(Exception):
-    """Another init or index of the same root is running."""
+    """Another plugin call is writing the same index."""
 
 
 @contextlib.contextmanager
-def root_lock(lock_dir, root):
-    """Hold an exclusive, cross-process, non-blocking lock for one repository root.
+def root_lock(root):
+    """Hold an exclusive, non-blocking ``flock`` on the repository root directory itself.
 
     ``codegraph index`` deletes the database before it takes codegraph's own
-    lock, so two inits of one root (parallel fleet sessions are separate
-    processes) must never overlap. The lock lives outside the repository.
+    lock, so an init must never overlap another init or a sync of the same
+    root. Locking the directory (opened read-only) gives every process of every
+    profile the same lock whatever its ``TMPDIR`` is, and writes nothing.
     """
-    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
-    status = os.lstat(lock_dir)
-    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
-        raise OSError(f"unsafe lock directory: {lock_dir}")
-    name = hashlib.sha256(os.fsencode(os.path.realpath(root))).hexdigest()[:32] + ".lock"
-    descriptor = os.open(os.path.join(lock_dir, name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    import fcntl  # POSIX only; importing lazily keeps the rest of the plugin importable elsewhere
+
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise BusyError(f"another init of {root} is running") from None
+            raise BusyError(f"another init or sync of {root} is running") from None
         yield
     finally:
         os.close(descriptor)

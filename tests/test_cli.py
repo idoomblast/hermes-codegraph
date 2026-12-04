@@ -1,6 +1,8 @@
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -26,8 +28,7 @@ def cli(load_plugin, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "fake output", "")
 
     def handler(**overrides):
-        deps = dict(which=which, run=run, environ=env, getcwd=lambda: str(tmp_path),
-                    lock_dir=str(tmp_path / "_locks"))
+        deps = dict(which=which, run=run, environ=env, getcwd=lambda: str(tmp_path))
         return module.make_handler(**(deps | overrides))
 
     return module, handler, calls, lookups, env
@@ -275,6 +276,7 @@ def test_init_excludes_through_a_worktree_common_dir(cli, tmp_path):
     common = _git_dir(tmp_path / "main" / ".git")
     gitdir = common / "worktrees" / "wt"
     gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/wt\n")
     (gitdir / "commondir").write_text("../..\n")
     worktree = tmp_path / "wt"
     worktree.mkdir()
@@ -602,3 +604,158 @@ def test_a_rule_with_leading_whitespace_does_not_count_as_present(cli, tmp_path)
     (info / "exclude").write_text(" .codegraph/\n")
     _init_ok(handler, tmp_path)
     assert (info / "exclude").read_text().splitlines() == [" .codegraph/", ".codegraph/"]
+
+
+# --- gate round 3: one lock for every profile, sync is a writer, links inside .codegraph ---
+
+
+def _hold_while(handler_factory, mode, root, inner):
+    """Run ``mode`` on ``root`` with a launch that blocks until ``inner()`` has run."""
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def slow_run(argv, **kwargs):
+        seen.append(argv)
+        entered.set()
+        release.wait(10)
+        return subprocess.CompletedProcess(argv, 0, "done", "")
+
+    first = {}
+    worker = threading.Thread(target=lambda: first.update(
+        json.loads(handler_factory(run=slow_run)({"mode": mode, "repo": str(root)}))))
+    worker.start()
+    try:
+        assert entered.wait(5), "first call never launched"
+        return inner(), first, seen
+    finally:
+        release.set()
+        worker.join(10)
+
+
+def _indexed(root):
+    (root / ".git").mkdir()
+    (root / ".codegraph").mkdir()
+    (root / ".codegraph" / "codegraph.db").write_text("x")
+
+
+def test_profiles_with_different_tmpdirs_share_the_init_lock(cli, tmp_path, monkeypatch):
+    # Hermes points TMPDIR at each profile's own scratch directory, so a lock
+    # keyed on the temp directory lets two profiles rebuild one index at once.
+    _, handler, calls, _, _ = cli
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _indexed(repo)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "profile-a"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "profile-a"))
+
+    def second():
+        monkeypatch.setenv("TMPDIR", str(tmp_path / "profile-b"))
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "profile-b"))
+        return json.loads(handler()({"mode": "init", "repo": str(repo)}))
+
+    result, first, seen = _hold_while(handler, "init", repo, second)
+    assert result["error"]["code"] == "busy" and len(seen) == 1 and first["ok"]
+
+
+def test_the_lock_is_the_root_directory_itself_across_processes(cli, tmp_path):
+    # Any process (another gateway, another profile) that holds the root's
+    # flock makes init back off; nothing is written to hold it.
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()",
+         str(tmp_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, "TMPDIR": "/"})
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
+        assert result["error"]["code"] == "busy" and not calls
+    finally:
+        holder.stdin.close()
+        holder.wait(10)
+    assert json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))["ok"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".codegraph", ".git"]
+
+
+@pytest.mark.parametrize("first, second", [("sync", "init"), ("init", "sync")])
+def test_sync_and_init_never_overlap_on_one_root(cli, tmp_path, first, second):
+    _, handler, _, _, _ = cli
+    _indexed(tmp_path)
+    result, earlier, seen = _hold_while(
+        handler, first, tmp_path, lambda: json.loads(handler()({"mode": second, "repo": str(tmp_path)})))
+    assert result["error"]["code"] == "busy" and earlier["ok"] and len(seen) == 1
+    assert json.loads(handler()({"mode": second, "repo": str(tmp_path)}))["ok"]
+
+
+def test_read_only_modes_do_not_wait_for_a_writer(cli, tmp_path):
+    _, handler, _, _, _ = cli
+    _indexed(tmp_path)
+    result, _, _ = _hold_while(
+        handler, "sync", tmp_path,
+        lambda: json.loads(handler()({"mode": "query", "query": "x", "repo": str(tmp_path)})))
+    assert result["ok"]
+
+
+@pytest.mark.parametrize("entry", [".gitignore", "codegraph.db-wal", "codegraph.db-shm", "codegraph.lock",
+                                   "fifo"])
+def test_a_link_or_special_file_inside_the_index_directory_is_refused(cli, tmp_path, entry):
+    # codegraph writes `.codegraph/.gitignore` and the SQLite side files by
+    # name and follows links, and a tracked link survives `git clone`.
+    _, handler, calls, lookups, _ = cli
+    outside = tmp_path / "outside" / "ignore"
+    outside.parent.mkdir()
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    index = repo / ".codegraph"
+    index.mkdir()
+    if entry == "fifo":
+        os.mkfifo(index / "codegraph.db-wal")
+    else:
+        (index / entry).symlink_to(outside)
+    result = json.loads(handler()({"mode": "init", "repo": str(repo)}))
+    assert not result["ok"] and result["error"]["code"] == "unsafe_index_location"
+    assert not calls and not lookups and not outside.exists()
+
+
+def test_plain_files_and_directories_inside_the_index_are_fine(cli, tmp_path):
+    _, handler, calls, _, _ = cli
+    _indexed(tmp_path)
+    (tmp_path / ".codegraph" / ".gitignore").write_text("*\n!.gitignore\n")
+    (tmp_path / ".codegraph" / "cache").mkdir()
+    _init_ok(handler, tmp_path)
+    assert calls[0][0][1] == "index"
+
+
+@pytest.mark.parametrize("value, ok", [(None, True), (".codegraph", True), (".codegraph-alt", False),
+                                       ("../elsewhere", False)])
+def test_init_refuses_an_alternate_codegraph_dir(cli, tmp_path, value, ok):
+    # codegraph honours CODEGRAPH_DIR and walks up to the nearest initialized
+    # parent, so an alternate name rebuilds an index the plugin never checked.
+    _, handler, calls, _, env = cli
+    (tmp_path / ".git").mkdir()
+    if value is not None:
+        env["CODEGRAPH_DIR"] = value
+    result = json.loads(handler()({"mode": "init", "repo": str(tmp_path)}))
+    assert result["ok"] is ok
+    if not ok:
+        assert result["error"]["code"] == "unsafe_index_location" and not calls
+
+
+def test_a_private_gitdir_without_head_is_not_followed_to_its_commondir(cli, tmp_path):
+    # Git rejects such a tree, so the plugin must not write the foreign exclude.
+    _, handler, _, _, _ = cli
+    foreign = _git_dir(tmp_path / "foreign" / ".git")
+    repo = tmp_path / "repo"
+    private = repo / "private"
+    private.mkdir(parents=True)
+    (private / "commondir").write_text(f"{foreign}\n")
+    (repo / ".git").write_text("gitdir: private\n")
+    _init_ok(handler, repo)
+    assert not (foreign / "info").exists()
+
+
+def test_the_plugin_imports_without_fcntl(load_plugin, monkeypatch):
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    assert load_plugin("cli").make_handler

@@ -12,7 +12,6 @@ from .paths import (
     _absolute,
     cli_lock_holder,
     declared_session_cwd,
-    default_lock_dir,
     exclude_index,
     find_git_root,
     find_indexed_repo,
@@ -93,6 +92,11 @@ class _Refusal(Exception):
         self.code = code
 
 
+# Modes that write the index. They hold the root lock so that an init (whose
+# `codegraph index` deletes the database first) never overlaps another writer.
+_WRITER_MODES = frozenset({"init", "sync"})
+
+
 def _command(mode, query, repo, path, terminal_cwd, getcwd, session_cwd=None):
     cwd = resolve_tool_cwd(terminal_cwd, repo, path, getcwd, session_cwd)
     if mode == "sync":
@@ -143,7 +147,7 @@ def _init_command(root):
 
 
 def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, getcwd=os.getcwd,
-                 session_cwd=None, lock_dir=None):
+                 session_cwd=None):
     def handler(args, **context):
         mode = "query"
         try:
@@ -163,14 +167,22 @@ def make_handler(*, which=shutil.which, run=subprocess.run, environ=os.environ, 
         except Exception as exc:
             return _failure(mode, "invalid_cwd", str(exc))
 
-        if mode != "init":
+        if mode not in _WRITER_MODES:
             return _launch(mode, cwd, command)
+        if mode == "init":
+            alternate = environ.get("CODEGRAPH_DIR")
+            if alternate not in (None, "", ".codegraph"):
+                # codegraph would index into (and walk up to) a different
+                # directory than the one the plugin checked and excludes.
+                return _failure(mode, "unsafe_index_location",
+                                f"CODEGRAPH_DIR={alternate!r} is set; init only builds .codegraph")
         try:
-            with root_lock(lock_dir or default_lock_dir(), cwd):
-                try:
-                    command = _init_command(cwd)
-                except _Refusal as refusal:
-                    return _failure(mode, refusal.code, str(refusal))
+            with root_lock(cwd):
+                if mode == "init":
+                    try:
+                        command = _init_command(cwd)
+                    except _Refusal as refusal:
+                        return _failure(mode, refusal.code, str(refusal))
                 return _launch(mode, cwd, command)
         except BusyError as exc:
             return _failure(mode, "busy", f"{exc}; retry when it finishes")

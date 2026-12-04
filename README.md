@@ -59,7 +59,7 @@ codegraph init .
 codegraph status .
 ```
 
-After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index). Concurrent `init` calls on one repository are serialized: a second one returns `busy` instead of rebuilding under the first, and an index location that is a symlink is refused (`unsafe_index_location`).
+After a successful `mode="init"` the plugin adds `.codegraph/` to the repository's local `.git/info/exclude` (the shared one for a worktree), so the index never shows up in `git status` and no tracked file changes. From a shell, add that line yourself. Calling `mode="init"` on a repository that already has an index runs `codegraph index`, which rebuilds it (also the fix for a corrupt or truncated index). `init` and `sync` on one repository never overlap, across processes and profiles: the plugin holds an exclusive lock on the repository directory itself while either runs, so a second call returns `busy` instead of rebuilding under the first. An index location that is not plain files and directories (a symlinked `.codegraph`, or a link inside it such as `.codegraph/.gitignore`) is refused with `unsafe_index_location`, and so is `init` while `CODEGRAPH_DIR` names another directory.
 
 Run `codegraph sync .` after larger edits, or call the tool with `mode="sync"` on an already indexed repository.
 
