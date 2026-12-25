@@ -204,7 +204,7 @@ The symbol nudge policy is tracked per `(session_id, canonical_repo)`:
 | T2 | Second consecutive qualifying search | `Still searching by text: **You must** call codegraph (query/explore/callers/callees/impact) BEFORE search_files or grep for code symbols.` |
 | T3 | Third consecutive qualifying search | `Stop using search_files or rg for code symbols here: **You must** call codegraph (query/explore/callers/callees/impact); text search only for *.md, *.yaml, *.json or after codegraph returns nothing.` |
 
-After the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
+By default, after the third annotation (`_CAP = 3`) the key is quiet for the rest of the process lifetime. The cap is configurable through `plugins.entries.codegraph.settings.nudge_cap` (for example `hermes config set plugins.entries.codegraph.settings.nudge_cap 5`) or the `CODEGRAPH_NUDGE_CAP` environment override; `0` disables symbol nudges, invalid values fall back to 3, and a gateway reload or restart applies a changed setting. A `codegraph` tool call resets the streak to zero for all resident keys in that session, but the total lifetime count is preserved and `AdvisoryState` buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`) are not reset. Passive `_codegraph_hint` annotations never increment or spend a symbol tier.
 
 ### Bounded state
 

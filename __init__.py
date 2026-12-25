@@ -33,6 +33,7 @@ def register(ctx):
         AdvisoryState,
         NudgePolicy,
         make_tool_execution_middleware,
+        resolve_cap,
     )
 
     handle = ctx.register_tool(
@@ -49,7 +50,10 @@ def register(ctx):
         registrar = getattr(ctx, "register_middleware", None)
         if callable(registrar):
             if handle is not None:
-                policy = NudgePolicy(advisory_state=advisory_state)
+                policy = NudgePolicy(
+                    advisory_state=advisory_state,
+                    cap=resolve_cap(getattr(ctx, "get_config", None)),
+                )
                 callback = make_tool_execution_middleware(policy)
             else:
                 # Validation stub: pure passthrough, no nudges.

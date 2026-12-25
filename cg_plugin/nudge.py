@@ -45,9 +45,39 @@ T3 = (
 _TIERS = (T1, T2, T3)
 
 _CAP = 3
+CAP_ENV = "CODEGRAPH_NUDGE_CAP"
 _DEFAULT_CAPACITY = 1024
 _TOMBSTONE_BITS = 65536
 _JSON_WHITESPACE = " \t\r\n"
+
+
+def coerce_cap(value, default=_CAP):
+    """Return a non-negative integer cap, or ``default`` for unusable input."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return default
+
+
+def resolve_cap(get_config=None, environ=None):
+    """Resolve the symbol-nudge cap: env override, then plugin settings, then default."""
+    source = os.environ if environ is None else environ
+    raw = source.get(CAP_ENV)
+    if isinstance(raw, str) and raw.strip():
+        return coerce_cap(raw)
+    if raw is not None and not isinstance(raw, str):
+        return coerce_cap(raw)
+    if callable(get_config):
+        try:
+            return coerce_cap(get_config("nudge_cap", _CAP))
+        except Exception:
+            return _CAP
+    return _CAP
 
 
 OBSERVED_STARTUP = "observed_startup"
@@ -187,6 +217,7 @@ class NudgePolicy:
     def __init__(self, *, classifier: Optional[Callable] = None, which: Callable = shutil.which,
                  logger: Optional[logging.Logger] = None,
                  capacity: int = _DEFAULT_CAPACITY,
+                 cap: int = _CAP,
                  key_hash: Callable = hash,
                  advisory_state: Optional[AdvisoryState] = None,
                  native_read_base: Optional[Callable] = None):
@@ -196,6 +227,7 @@ class NudgePolicy:
         self.which = which
         self._logger = logger or logging.getLogger(__name__)
         self._capacity = capacity
+        self._cap = coerce_cap(cap)
         self._key_hash = key_hash
         self._lock = threading.Lock()
         self._cache = OrderedDict()
@@ -357,7 +389,7 @@ class NudgePolicy:
             else:
                 self._cache.move_to_end(cache_key)
 
-            if entry.total >= _CAP:
+            if entry.total >= self._cap:
                 return None
             streak_index = entry.streak
             if streak_index >= len(_TIERS):

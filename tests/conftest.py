@@ -15,6 +15,7 @@ PACKAGE = "hermes_plugins.codegraph"
 @pytest.fixture
 def load_plugin(monkeypatch):
     monkeypatch.delenv("TERMINAL_CWD", raising=False)
+    monkeypatch.delenv("CODEGRAPH_NUDGE_CAP", raising=False)
     created_namespace = "hermes_plugins" not in sys.modules
     if created_namespace:
         namespace = ModuleType("hermes_plugins")
@@ -58,6 +59,10 @@ def ctx():
             self.on_register = lambda: None
             self.middleware = []
             self._middleware_registrar = True
+            self.config = {}
+
+        def get_config(self, key, default=None):
+            return self.config.get(key, default)
 
         def register_tool(self, *, name, toolset, schema, handler, override=False):
             self.calls.append(name)

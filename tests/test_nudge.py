@@ -645,6 +645,38 @@ def test_tiers_reset_per_session_but_total_cap_stays_three(load_plugin):
     assert _fire(policy, "s2") is None
 
 
+def test_configured_cap_controls_symbol_nudge_budget(load_plugin):
+    policy = _policy(load_plugin, cap=5)
+    assert [_tier_of(_fire(policy, "s")) for _ in range(6)] == [T1, T2, T3, T3, T3, None]
+
+    policy = _policy(load_plugin, cap=1)
+    assert [_tier_of(_fire(policy, "s")) for _ in range(2)] == [T1, None]
+
+    policy = _policy(load_plugin, cap=0)
+    assert _fire(policy, "s") is None
+
+
+def test_cap_coercion_and_resolution(load_plugin):
+    module = load_plugin("nudge")
+    assert module.coerce_cap(0) == 0
+    assert module.coerce_cap("7") == 7
+    assert module.coerce_cap(" 7 ") == 7
+    for bad in (-1, True, False, None, "x", "-1", 2.5):
+        assert module.coerce_cap(bad) == 3
+    assert module.resolve_cap(lambda key, default: 5, environ={}) == 5
+    assert module.resolve_cap(lambda key, default: 5, environ={"CODEGRAPH_NUDGE_CAP": "2"}) == 2
+    assert module.resolve_cap(lambda key, default: 5, environ={"CODEGRAPH_NUDGE_CAP": "nope"}) == 3
+    assert module.resolve_cap(lambda key, default: 5,
+                              environ={"CODEGRAPH_NUDGE_CAP": "  "}) == 5
+    assert module.resolve_cap(None, environ={}) == 3
+
+    def boom(key, default):
+        raise RuntimeError("nope")
+
+    assert module.resolve_cap(boom, environ={}) == 3
+    assert module.resolve_cap(lambda key, default: default, environ={}) == 3
+
+
 def test_reset_covers_all_of_session_but_not_other_session(load_plugin):
     policy = _policy(load_plugin)
     repo_a = "/repo-a"

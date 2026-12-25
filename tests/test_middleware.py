@@ -410,6 +410,32 @@ def test_root_anchor_transform_still_injects_nested_match_instructions(
 # ---------------------------------------------------------------------------
 
 
+def test_register_passes_configured_nudge_cap_to_policy(
+    load_plugin, ctx, monkeypatch, tmp_path, caplog,
+):
+    from tests.test_eager import FakeHost  # reuse the host fixture machinery
+
+    FakeHost(ctx).install(monkeypatch)
+    plugin = load_plugin()
+    nudge = load_plugin("nudge")
+    captured = {}
+
+    class Recorder:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(nudge, "NudgePolicy", Recorder)
+    ctx.config["nudge_cap"] = 5
+    plugin.register(ctx)
+    assert captured["cap"] == 5
+
+    captured.clear()
+    ctx.config["nudge_cap"] = 2
+    monkeypatch.setenv("CODEGRAPH_NUDGE_CAP", "7")
+    plugin.register(ctx)
+    assert captured["cap"] == 7
+
+
 def test_c_registers_one_tool_execution_middleware_and_keeps_a_and_b(
     load_plugin, ctx, monkeypatch, tmp_path,
 ):

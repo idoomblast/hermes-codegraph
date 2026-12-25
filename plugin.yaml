@@ -6,3 +6,8 @@ license: MIT
 homepage: https://github.com/idoomblast/hermes-codegraph
 provides_tools: [codegraph]
 provides_middleware: [tool_execution]
+config_schema:
+  nudge_cap:
+    type: integer
+    default: 3
+    description: Maximum _codegraph_nudge annotations per session and repository; 0 disables symbol nudges.

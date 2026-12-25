@@ -87,7 +87,7 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
 
 - It maintains three independent buckets (`observed_startup`, `indexed_passive`, `unindexed_notice`), each guarded by one `threading.Lock` and pairing an `OrderedDict` (capacity 1,024) with a 65,536-bit tombstone `bytearray`.
 - `emit_once(kind, key, build, *, unless_seen=None)` checks `unless_seen` and `kind` atomically before invoking `build()`, records the key only when output is nonempty, and sets a tombstone bit on LRU eviction so evicted keys stay suppressed for the process lifetime.
-- In-process state lifetime: `codegraph` tool calls reset only symbol-nudge `streak` on resident `NudgePolicy` keys; they never replenish `_CAP = 3` and never reset `AdvisoryState` buckets.
+- In-process state lifetime: `codegraph` tool calls reset only symbol-nudge `streak` on resident `NudgePolicy` keys; they never replenish the configured symbol-nudge cap (default `_CAP = 3`, set via `plugins.entries.codegraph.settings.nudge_cap` or `CODEGRAPH_NUDGE_CAP`) and never reset `AdvisoryState` buckets.
 
 ## Static shell inspection and path resolution
 
@@ -116,7 +116,7 @@ The adapter uses private host surfaces. `hermes plugins validate .` reports an e
 - **Routing and budgets:**
   - Unindexed Git repo (`inspect_repo` finds `.git` without `.codegraph/codegraph.db`): emit `_codegraph_hint` once via `unindexed_notice` for `search_files` and static `terminal` read/search calls (even when `codegraph` binary is absent on `PATH`), using `UNINDEXED_NOTICE_TEXT`. Non-Git paths and unindexed native `read_file` stay silent.
   - Indexed repo (requires `codegraph` on `PATH`): emit `_codegraph_hint` once via `indexed_passive` on eligible native `read_file` (outside startup root, unseen in `observed_startup`), shell reads (`_READ_HINT`), or cross-repo searches (outside startup root, unseen in `observed_startup`), without spending a symbol tier.
-  - Otherwise, if the search names a qualifying non-config ASCII identifier or identifier alternation (`search_files` or terminal search; the first alternative's last name part is the routed symbol), apply `_codegraph_nudge` (`T1`/`T2`/`T3`) capped at `_CAP = 3` per `(session_id, canonical_repo)` in `NudgePolicy._cache` (capacity 1,024 + 65,536-bit tombstone bitset) and emit one INFO `nudge_fired` log event.
+  - Otherwise, if the search names a qualifying non-config ASCII identifier or identifier alternation (`search_files` or terminal search; the first alternative's last name part is the routed symbol), apply `_codegraph_nudge` (`T1`/`T2`/`T3`) capped at the configured cap (default `_CAP = 3`) per `(session_id, canonical_repo)` in `NudgePolicy._cache` (capacity 1,024 + 65,536-bit tombstone bitset) and emit one INFO `nudge_fired` log event.
 - Fail open: if policy evaluation or splicing fails, return the original result unchanged.
 
 ## Testing
@@ -162,7 +162,7 @@ Use disposable temporary directories (with temporary `.codegraph/codegraph.db` o
 | `plugins.isolation: in_process`, compatible core surfaces | Tool is eager, prompt hint renders, passive `_codegraph_hint` and symbol `_codegraph_nudge` may fire. |
 | `plugins.isolation: host` | In-process eager change and callable prompt hint are unavailable; tool remains a normal plugin tool. |
 | Immutable core container or changed private interface | Adapter logs once, rolls back partial changes, leaves the tool deferred. |
-| Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders for the cwd and any repo-root walk-up from it; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to `_CAP = 3`. |
+| Indexed repo (`.codegraph/codegraph.db` + CLI on `PATH`) | Tool succeeds; startup prompt hint renders for the cwd and any repo-root walk-up from it; passive `_codegraph_hint` fires once on cross-repo touch or shell read; symbol search nudges up to the configured cap (default `_CAP = 3`). |
 | Unindexed Git repo (`.git` dir or worktree file) | Startup/first-touch emits one-time passive status notice (`_codegraph_hint` or prompt notice), even if `codegraph` CLI is absent; tells the agent to call `mode=init`; `sync` returns `not_indexed`. |
 | Non-Git / scratch directory | No prompt hint, no `_codegraph_hint`, and no `_codegraph_nudge`; all native results stay byte-identical. |
 | Missing `codegraph` binary | Tool returns `binary_missing`; unindexed Git status notices still work; indexed `_codegraph_hint` and `_codegraph_nudge` are suppressed. |
